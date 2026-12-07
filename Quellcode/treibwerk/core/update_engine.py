@@ -116,34 +116,55 @@ foreach ($u in $result.Updates) {
     if isinstance(raw_items, dict):
         raw_items = [raw_items]
 
-    # Lookup-Map HardwareID -> DeviceInfo für Versionsvergleich (erst spezifische HWIDs, dann compatible_ids)
-    hwid_to_dev: dict[str, DeviceInfo] = {}
-    base_to_dev: dict[str, DeviceInfo] = {}
+    # Lookup-Map HardwareID -> DeviceInfo für Versionsvergleich (erst verbundene, dann getrennte Geräte)
+    conn_hwid_to_dev: dict[str, DeviceInfo] = {}
+    conn_base_to_dev: dict[str, DeviceInfo] = {}
+    disc_hwid_to_dev: dict[str, DeviceInfo] = {}
+    disc_base_to_dev: dict[str, DeviceInfo] = {}
     if inventory:
-        all_inv_devs = inventory.connected_devices + inventory.disconnected_devices
-        for dev in all_inv_devs:
+        for dev in inventory.connected_devices:
             for h in dev.hardware_ids:
                 hu = h.upper().strip()
                 if hu:
-                    hwid_to_dev.setdefault(hu, dev)
+                    conn_hwid_to_dev.setdefault(hu, dev)
                 bh = extract_base_hardware_id(h)
                 if bh:
-                    base_to_dev.setdefault(bh, dev)
-        for dev in all_inv_devs:
+                    conn_base_to_dev.setdefault(bh, dev)
+        for dev in inventory.connected_devices:
             for h in dev.compatible_ids:
                 hu = h.upper().strip()
                 if hu:
-                    hwid_to_dev.setdefault(hu, dev)
+                    conn_hwid_to_dev.setdefault(hu, dev)
                 bh = extract_base_hardware_id(h)
                 if bh:
-                    base_to_dev.setdefault(bh, dev)
+                    conn_base_to_dev.setdefault(bh, dev)
+
+        for dev in inventory.disconnected_devices:
+            for h in dev.hardware_ids + dev.compatible_ids:
+                hu = h.upper().strip()
+                if hu:
+                    disc_hwid_to_dev.setdefault(hu, dev)
+                bh = extract_base_hardware_id(h)
+                if bh:
+                    disc_base_to_dev.setdefault(bh, dev)
 
     candidates: list[UpdateCandidate] = []
     for item in raw_items:
         hwid = (item.get("hwid") or "").strip()
-        matched_dev = hwid_to_dev.get(hwid.upper()) if hwid else None
-        if matched_dev is None and hwid:
-            matched_dev = base_to_dev.get(extract_base_hardware_id(hwid))
+        hwid_up = hwid.upper()
+        base_hwid = extract_base_hardware_id(hwid) if hwid else ""
+        matched_dev = conn_hwid_to_dev.get(hwid_up) if hwid else None
+        if matched_dev is None and base_hwid:
+            matched_dev = conn_base_to_dev.get(base_hwid)
+
+        # Abgezogene / nicht verbundene USB- oder Geistergeräte nicht endlos als WUA-Update anbieten
+        if inventory is not None and inventory.connected_devices and matched_dev is None:
+            matched_disc = disc_hwid_to_dev.get(hwid_up) if hwid else None
+            if matched_disc is None and base_hwid:
+                matched_disc = disc_base_to_dev.get(base_hwid)
+            if matched_disc is not None or bool(hwid):
+                continue
+
         title = (item.get("title") or "").strip()
 
         # Versionsnummer oft im WUA-Titel wie "... - 32.0.16.2140" oder 3-teilig

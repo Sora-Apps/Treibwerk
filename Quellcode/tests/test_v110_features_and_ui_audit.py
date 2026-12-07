@@ -111,9 +111,10 @@ class TestV110FeaturesAndUiAudit(unittest.TestCase):
         section_110 = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), "1.1.0")
         self.assertIn("Game Ready", section_110)
         self.assertIn("CHANGELOG.md", section_110)
+        section_120 = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), "1.2.0")
+        self.assertIn("Rollback", section_120)
         section_cur = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), APP_VERSION)
         self.assertTrue(section_cur.strip())
-        self.assertIn("Rollback", section_cur)
 
         rel = AppReleaseInfo(
             tag_name="v1.0.1",

@@ -30,9 +30,12 @@ from treibwerk.core.safe_installer import (
     _link_backups_with_installed_driver,
     scan_oem_driver_packages,
 )
-from treibwerk.models import AuditEvent, BackupEntry, DeviceInfo
+from treibwerk.core.scanner import SystemInventory
+from treibwerk.core.update_engine import search_wua_driver_updates
+from treibwerk.models import AuditEvent, BackupEntry, DeviceInfo, TransferProgress
 from treibwerk.ui.dialogs import ManualDriverBackupDialog, RollbackConfirmDialog
 from treibwerk.ui.views.backup_view import BackupView
+from treibwerk.ui.views.updates_view import UpdatesView
 from treibwerk.utils.audit_db import AuditDatabase
 
 
@@ -456,6 +459,109 @@ class TestRollbackVault(unittest.TestCase):
             dlg_man._accept_selected()
             self.assertEqual(dlg_man.selected_device.driver_name, "oem12.inf")
             dlg_man.close()
+
+    def test_v121_transfer_banner_reset_and_wua_disconnected_filter(self) -> None:
+        uv = UpdatesView()
+        uv.show()
+        uv.set_candidates([], "Erster Scan")
+        uv.update_transfer_progress(
+            TransferProgress(
+                phase="DONE",
+                current_file_index=3,
+                total_files=3,
+                downloaded_files=3,
+                installed_files=3,
+                status_text="Installation abgeschlossen",
+            )
+        )
+        self.app.processEvents()
+        self.assertTrue(uv.transfer_card.isVisible())
+        self.assertIn("Installation abgeschlossen", uv.lbl_tf_detail.text())
+
+        # Sichtbares Transfer-Banner darf bei set_candidates nicht mit Scan-Text überschrieben werden
+        uv.set_candidates([], "4 WHQL-Update(s) gefunden")
+        self.app.processEvents()
+        self.assertIn("Installation abgeschlossen", uv.lbl_tf_detail.text())
+
+        # Neuer Scan muss das alte Transfer-Banner sauber zurücksetzen und ausblenden
+        uv.set_busy(True, "Scanne...", mode="scan")
+        self.app.processEvents()
+        self.assertFalse(uv.transfer_card.isVisible())
+        self.assertEqual(uv.pb_transfer.value(), 0)
+        self.assertEqual(uv.lbl_tf_detail.text(), "")
+        uv.set_busy(False, mode="scan")
+        uv.close()
+
+        # WUA-Filter: Abgezogene / nicht verbundene USB-Geräte dürfen nicht endlos angeboten werden
+        inv = SystemInventory(
+            connected_devices=[
+                DeviceInfo(
+                    instance_id=r"HID\VID_046D&PID_C539\1",
+                    description="USB-Eingabegerät",
+                    class_name="HIDClass",
+                    class_guid="{745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
+                    manufacturer="Logitech",
+                    status="Started",
+                    driver_version="1.0.0.1",
+                    driver_date="2025-01-01",
+                    hardware_ids=[r"HID\VID_046D&PID_C539"],
+                )
+            ],
+            disconnected_devices=[
+                DeviceInfo(
+                    instance_id=r"USB\VID_1A86&PID_7523\5&1",
+                    description="USB-SERIAL CH340",
+                    class_name="Ports",
+                    class_guid="",
+                    manufacturer="wch.cn",
+                    status="Disconnected",
+                    is_connected=False,
+                    hardware_ids=[r"USB\VID_1A86&PID_7523"],
+                )
+            ],
+        )
+        fake_wua = {
+            "count": 3,
+            "items": [
+                {
+                    "update_id": "u-hid",
+                    "title": "Logitech HID 2.0.0.1",
+                    "driver_class": "HIDClass",
+                    "manufacturer": "Logitech",
+                    "model": "USB-Eingabegerät",
+                    "provider": "Logitech",
+                    "hwid": r"HID\VID_046D&PID_C539",
+                    "ver_date": "2026-07-06",
+                    "size_bytes": 500000,
+                },
+                {
+                    "update_id": "u-ch340",
+                    "title": "wch.cn - Ports - 3.9.2024.9",
+                    "driver_class": "Ports",
+                    "manufacturer": "wch.cn",
+                    "model": "USB-SERIAL CH340",
+                    "provider": "wch.cn",
+                    "hwid": r"USB\VID_1A86&PID_7523",
+                    "ver_date": "2024-09-16",
+                    "size_bytes": 200000,
+                },
+                {
+                    "update_id": "u-samsung",
+                    "title": "SAMSUNG Electronics Co., Ltd. - Modem - 2.19.0.0",
+                    "driver_class": "Modem",
+                    "manufacturer": "SAMSUNG",
+                    "model": "SAMSUNG_Android",
+                    "provider": "SAMSUNG",
+                    "hwid": r"USB\VID_04E8&PID_6860",
+                    "ver_date": "2026-04-08",
+                    "size_bytes": 300000,
+                },
+            ],
+        }
+        with patch("treibwerk.core.update_engine.run_powershell_json", return_value=(0, fake_wua, "")):
+            cands, _msg = search_wua_driver_updates(inventory=inv)
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0].update_id, "u-hid")
 
 
 if __name__ == "__main__":

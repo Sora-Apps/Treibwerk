@@ -798,6 +798,8 @@ class UpdatesView(QWidget):
         is_transfer = bool(busy) and mode == "transfer"
         if busy and not is_transfer and self.mode_stack.currentIndex() == 1:
             self.mode_stack.setCurrentIndex(0)
+        if busy and not is_transfer:
+            self.reset_transfer_banner()
         self.btn_scan.setEnabled(not is_transfer)
         self.btn_scan.setText("Scan anhalten" if (busy and not is_transfer) else "System scannen")
         self.scan_progress_box.setVisible(bool(busy) and not is_transfer)
@@ -850,6 +852,16 @@ class UpdatesView(QWidget):
             f"{len(inventory.connected_devices)} Geräte geprüft"
         )
 
+    def reset_transfer_banner(self) -> None:
+        self.transfer_card.setVisible(False)
+        self.lbl_tf_phase.setText("Bereit")
+        self.lbl_tf_speed.setText("")
+        self.lbl_tf_speed.setVisible(False)
+        self.lbl_tf_counts.setText("Geladen: 0 / 0 Dateien  ·  Installiert: 0 / 0")
+        self.pb_transfer.setValue(0)
+        self.lbl_tf_detail.setText("")
+        self.lbl_tf_detail.setToolTip("")
+
     def update_transfer_progress(self, tp: TransferProgress) -> None:
         if tp.phase in ("DOWNLOAD", "VERIFY", "INSTALL", "ERROR", "DONE") or tp.percent > 0:
             self.transfer_card.setVisible(True)
@@ -898,7 +910,7 @@ class UpdatesView(QWidget):
         self._candidates = list(candidates)
         self._selected_ids = {c.update_id for c in self._candidates}
         self._queued_downloads.clear()
-        if status_text:
+        if status_text and not self.transfer_card.isVisible():
             self.lbl_tf_detail.setText(status_text)
         self.mode_stack.setCurrentIndex(1)
         self._update_hero_banner()

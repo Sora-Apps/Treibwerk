@@ -2,6 +2,12 @@
 
 Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/lang/de/) dokumentiert.
 
+## [1.2.1] - 2026-12-07
+
+### Behoben
+- **Transfer-Banner bei neuem Scan zurücksetzen:** Beim Start eines neuen Treiber-Scans wird das vorherige `Abgeschlossen · 100 %`-Transfer-Banner (`UpdatesView`) nun vollständig zurückgesetzt und ausgeblendet, sodass alter Installationsstatus und neue Scan-Ergebnisse nicht mehr vermischt angezeigt werden.
+- **Keine Endlos-Schleife für abgezogene USB-Geräte (WUA):** Windows-Update-Treiberangebote (`IsInstalled=0`), deren Hardware-ID nur zu aktuell nicht angeschlossenen/abgezogenen Geräten gehört (z. B. `USB-SERIAL CH340`, `SAMSUNG_Android`), werden im Scan herausgefiltert, statt nach erfolgreicher Installation beim nächsten Scan sofort wieder zu erscheinen.
+
 ## [1.2.0] - 2026-12-07
 
 ### Neu
