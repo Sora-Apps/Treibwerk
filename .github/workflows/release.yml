@@ -75,12 +75,10 @@ jobs:
         shell: powershell
         run: |
           $tagVersion = "${{ github.ref_name }}".TrimStart('v', 'V')
-          $notes = ""
           if (Test-Path -LiteralPath ".\CHANGELOG.md") {
-            $notes = (python -B -c "import sys; sys.path.insert(0, 'Quellcode'); from pathlib import Path; from treibwerk.core.app_updater import extract_changelog_section; print(extract_changelog_section(Path('CHANGELOG.md').read_text(encoding='utf-8'), sys.argv[1]))" "$tagVersion").Trim()
+            python -B -c "import sys; sys.path.insert(0, 'Quellcode'); from pathlib import Path; from treibwerk.core.app_updater import extract_changelog_section; notes = extract_changelog_section(Path('CHANGELOG.md').read_text(encoding='utf-8'), sys.argv[1]).strip(); Path('release_notes.md').write_text(notes, encoding='utf-8') if notes else None" "$tagVersion"
           }
-          if ($notes) {
-            Set-Content -LiteralPath ".\release_notes.md" -Value $notes -Encoding UTF8
+          if ((Test-Path -LiteralPath ".\release_notes.md") -and ((Get-Item -LiteralPath ".\release_notes.md").Length -gt 0)) {
             "USE_BODY_PATH=true" >> $env:GITHUB_ENV
           } else {
             "USE_BODY_PATH=false" >> $env:GITHUB_ENV
