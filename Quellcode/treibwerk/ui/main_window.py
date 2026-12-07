@@ -89,14 +89,14 @@ from treibwerk.models import (
 )
 from treibwerk.ui.dialogs import AmdDirectCenterDialog, AmdInstallModeDialog, NvidiaInstallModeDialog
 from treibwerk.ui.settings_dialog import SettingsDialog, load_app_settings
-from treibwerk.ui.theme import apply_windows_titlebar_theme, build_stylesheet, create_app_icon, create_nav_icon
+from treibwerk.ui.theme import ElidedLabel, apply_windows_titlebar_theme, build_stylesheet, create_app_icon, create_nav_icon
 from treibwerk.ui.views.backup_view import BackupView
 from treibwerk.ui.views.cleaner_view import CleanerView
 from treibwerk.ui.views.tools_view import ToolsView
 from treibwerk.ui.views.updates_view import UpdatesView
 from treibwerk.ui.workers import BackgroundWorker
 from treibwerk.utils.audit_db import AuditDatabase
-from treibwerk.utils.win_process import is_admin, relaunch_as_admin
+from treibwerk.utils.win_process import is_admin, relaunch_as_admin, run_cmd
 
 
 _ORPHAN_WORKERS: list[BackgroundWorker] = []
@@ -129,6 +129,7 @@ class MainWindow(QMainWindow):
         self._transfer_busy: bool = False
         self._cleanup_busy: bool = False
         self._component_install_busy: set[str] = set()
+        self._session_reboot_devices: list[str] = []
         self._closing: bool = False
 
         self._build_ui()
@@ -173,9 +174,10 @@ class MainWindow(QMainWindow):
         lbl_brand = QLabel(APP_NAME)
         lbl_brand.setStyleSheet("font-size: 14px; font-weight: 700;")
         brand_txt.addWidget(lbl_brand)
-        lbl_sub = QLabel(f"WHQL Treibermanager · v{APP_VERSION}")
+        lbl_sub = ElidedLabel(f"WHQL-Manager · v{APP_VERSION}")
         lbl_sub.setProperty("role", "muted")
         lbl_sub.setStyleSheet("font-size: 10px;")
+        lbl_sub.setToolTip(f"WHQL Treibermanager · v{APP_VERSION}")
         brand_txt.addWidget(lbl_sub)
         br_lay.addLayout(brand_txt, 1)
         sb_lay.addWidget(brand_row)
@@ -212,14 +214,13 @@ class MainWindow(QMainWindow):
             ic_lbl.setPixmap(create_nav_icon(kind, active=(idx == 0), size=20, dark_mode=(self.theme_mode != "light")).pixmap(20, 20))
             t_lay.addWidget(ic_lbl)
 
-            txt_lbl = QLabel(title)
+            txt_lbl = ElidedLabel(title)
             txt_lbl.setStyleSheet(
                 "font-size: 13px; font-weight: 700;"
                 if idx == 0
                 else "font-size: 13px; font-weight: 600;"
             )
-            t_lay.addWidget(txt_lbl)
-            t_lay.addStretch(1)
+            t_lay.addWidget(txt_lbl, 1)
 
             cnt_lbl = QLabel("")
             cnt_lbl.setProperty("badge", "nav_count")
@@ -316,6 +317,7 @@ class MainWindow(QMainWindow):
         self.updates_view.request_install_game_component.connect(self._start_install_game_component)
         self.updates_view.request_open_sysinfo.connect(self._open_sysinfo_page)
         self.updates_view.request_open_cleaner.connect(self.open_cleaner_page)
+        self.updates_view.request_system_reboot.connect(self._prompt_system_reboot)
         self.updates_view.navigate_to.connect(self._go_to_page)
 
         # 1: Sichere Bereinigung
@@ -410,6 +412,7 @@ class MainWindow(QMainWindow):
         self.updates_view.chk_restore_point.setChecked(bool(cfg.get("create_restore_point", True)))
         self.updates_view.chk_backup_driver.setChecked(bool(cfg.get("auto_backup_before_install", True)))
         self.updates_view.chk_auto_install_after.setChecked(bool(cfg.get("auto_install_after_download", True)))
+        self.updates_view.set_nvidia_branch(str(cfg.get("nvidia_driver_branch", "game_ready")))
 
     def _restore_window_geometry(self) -> None:
         if not bool(self.app_settings.get("remember_window", True)):
@@ -870,10 +873,11 @@ class MainWindow(QMainWindow):
             cat_cands: list[UpdateCandidate] = []
             wua_cands: list[UpdateCandidate] = []
 
+            nv_branch = str(self.app_settings.get("nvidia_driver_branch", "game_ready"))
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
             try:
                 f_health = pool.submit(run_system_health_probe, inv)
-                f_nv = pool.submit(search_nvidia_direct_updates, inv)
+                f_nv = pool.submit(search_nvidia_direct_updates, inv, driver_branch=nv_branch)
                 f_amd = pool.submit(search_amd_direct_updates, inv, motherboard_name=mb_fast, cpu_name=cpu_fast)
                 f_intel = pool.submit(search_intel_direct_updates, inv)
                 futures_map: dict[concurrent.futures.Future, tuple[str, str]] = {
@@ -947,6 +951,12 @@ class MainWindow(QMainWindow):
 
             self.updates_view.set_busy(False)
             self.updates_view.update_system_summary(inv, health, assessments)
+            merged_reboot_devs = list(dict.fromkeys([*health.reboot_pending_devices, *self._session_reboot_devices]))
+            self.updates_view.set_reboot_status(
+                bool(health.reboot_pending or self._session_reboot_devices),
+                merged_reboot_devs,
+                health.reboot_reasons,
+            )
             self._apply_scan_lists_to_views()
             self.cleaner_view.set_assessments(assessments)
             self.backup_view.update_system_state(inv, health, assessments)
@@ -1175,11 +1185,14 @@ class MainWindow(QMainWindow):
                 nv_item.downloaded_bytes or nv_item.candidate.size_bytes,
                 available_components=nvidia_avail,
                 parent=self,
+                initial_options=self._load_saved_nvidia_profile(),
             )
             if not dlg.exec() or not dlg.selected_mode:
                 return
             if dlg.selected_mode == "cleanstall":
                 nvidia_cleanstall_options = dlg.cleanstall_options
+                if getattr(dlg, "remember_profile", False) and nvidia_cleanstall_options is not None:
+                    self._save_nvidia_profile(nvidia_cleanstall_options)
             if len(ready) == 1:
                 skip_confirm = True
 
@@ -1190,12 +1203,14 @@ class MainWindow(QMainWindow):
             if q.is_vendor_exe and "AMD" in q.candidate.source.upper() and q.local_file_path
         ]
         for amd_item in amd_items:
+            is_chip = is_amd_chipset_candidate(amd_item.candidate)
             amd_dlg = AmdInstallModeDialog(
                 amd_item.candidate.title,
                 amd_item.local_file_path,
                 amd_item.downloaded_bytes or amd_item.candidate.size_bytes,
-                is_chipset=is_amd_chipset_candidate(amd_item.candidate),
+                is_chipset=is_chip,
                 is_web_installer=is_amd_web_installer(amd_item.local_file_path),
+                initial_options=self._load_saved_amd_profile(is_chipset=is_chip),
                 parent=self,
             )
             if not amd_dlg.exec() or not amd_dlg.selected_mode:
@@ -1204,6 +1219,8 @@ class MainWindow(QMainWindow):
                 amd_options_by_uid[amd_item.candidate.update_id] = amd_dlg.adrenalin_options
                 if amd_adrenalin_options is None:
                     amd_adrenalin_options = amd_dlg.adrenalin_options
+                if getattr(amd_dlg, "remember_profile", False):
+                    self._save_amd_profile(amd_dlg.adrenalin_options, is_chipset=is_chip)
             if len(ready) == 1:
                 skip_confirm = True
 
@@ -1265,10 +1282,19 @@ class MainWindow(QMainWindow):
         self._refresh_vault_and_audit()
         if session.installed_update_ids:
             done_ids = set(session.installed_update_ids)
+            installed_names = [u.device_name or u.title for u in self.updates if u.update_id in done_ids]
             self.updates = [u for u in self.updates if u.update_id not in done_ids]
             self.queued_downloads = [q for q in self.queued_downloads if q.candidate.update_id not in done_ids]
             self._apply_scan_lists_to_views()
             self.updates_view.set_queued_downloads(self.queued_downloads)
+            if getattr(session, "needs_reboot", False):
+                for nm in installed_names:
+                    if nm and nm not in self._session_reboot_devices:
+                        self._session_reboot_devices.append(nm)
+                reasons = list(self.health.reboot_reasons) if self.health else []
+                if "Aktualisierte Treiber erfordern einen Neustart" not in reasons:
+                    reasons.append("Aktualisierte Treiber erfordern einen Neustart")
+                self.updates_view.set_reboot_status(True, self._session_reboot_devices, reasons)
 
         if not session.post_install_healthy and session.pre_install_backups:
             reply = QMessageBox.warning(
@@ -1313,6 +1339,61 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Installation Hinweis", f"{session.summary}\n\n{session.details}")
             return
         QMessageBox.information(self, "Installation abgeschlossen", session.summary)
+
+    def _load_saved_nvidia_profile(self) -> Optional[NvidiaCleanstallOptions]:
+        raw = self.audit_db.get_setting("nvidia_cleanstall_profile_json", "")
+        if not raw:
+            return None
+        try:
+            return NvidiaCleanstallOptions.from_dict(json.loads(raw))
+        except Exception:
+            return None
+
+    def _save_nvidia_profile(self, opts: NvidiaCleanstallOptions) -> None:
+        try:
+            self.audit_db.set_setting(
+                "nvidia_cleanstall_profile_json",
+                json.dumps(opts.to_dict(), ensure_ascii=False),
+            )
+        except Exception:
+            pass
+
+    def _load_saved_amd_profile(self, *, is_chipset: bool) -> Optional[AmdAdrenalinOptions]:
+        key = "amd_chipset_profile_json" if is_chipset else "amd_adrenalin_profile_json"
+        raw = self.audit_db.get_setting(key, "")
+        if not raw:
+            return None
+        try:
+            return AmdAdrenalinOptions.from_dict(json.loads(raw))
+        except Exception:
+            return None
+
+    def _save_amd_profile(self, opts: AmdAdrenalinOptions, *, is_chipset: bool) -> None:
+        key = "amd_chipset_profile_json" if is_chipset else "amd_adrenalin_profile_json"
+        try:
+            self.audit_db.set_setting(key, json.dumps(opts.to_dict(), ensure_ascii=False))
+        except Exception:
+            pass
+
+    def _prompt_system_reboot(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Windows jetzt neu starten?",
+            "Möchten Sie den PC jetzt neu starten, um ausstehende Treiberänderungen abzuschließen?\n\n"
+            "Bitte speichern Sie vorher alle offenen Dateien.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.audit_db.log("SYSTEM", "Benutzer hat Neustart über Hinweis-Banner ausgelöst", "", "", "INFO")
+        rc, _, stderr = run_cmd(["shutdown.exe", "/r", "/t", "0"], timeout=10)
+        if rc != 0:
+            QMessageBox.warning(
+                self,
+                "Neustart fehlgeschlagen",
+                f"Windows-Neustart konnte nicht ausgelöst werden:\n{stderr or f'Code {rc}'}",
+            )
 
     # ======================================================================
     # 4. DIREKTE DRIVERSTORE-BEREINIGUNG (OHNE SCHUTZSCHALTUNGEN)

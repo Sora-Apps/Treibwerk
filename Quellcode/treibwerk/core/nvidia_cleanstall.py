@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import shutil
 import winreg
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -90,6 +90,23 @@ class NvidiaCleanstallOptions:
             disable_telemetry_tasks=True,
             enable_msi_mode=False,
         )
+
+    def to_dict(self) -> dict[str, bool]:
+        """Serialisiert alle Optionen als einfaches bool-Dictionary."""
+        return {k: bool(v) for k, v in asdict(self).items()}
+
+    @classmethod
+    def from_dict(cls, data: object) -> "NvidiaCleanstallOptions":
+        """Lädt Optionen fehlertolerant aus einem Dictionary."""
+        base = cls.gaming()
+        if not isinstance(data, dict):
+            return base
+        valid_fields = {f.name for f in fields(cls)}
+        kwargs = asdict(base)
+        for key, val in data.items():
+            if key in valid_fields:
+                kwargs[key] = bool(val)
+        return cls(**kwargs)
 
 
 def inspect_nvidia_archive_components(exe_path: str | Path) -> set[str]:

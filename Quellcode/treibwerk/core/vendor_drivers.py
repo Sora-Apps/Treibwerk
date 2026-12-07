@@ -315,9 +315,27 @@ def match_nvidia_gpu_ids(gpu_description: str, product_table: list[tuple[str, st
     return None
 
 
+NVIDIA_BRANCH_GAME_READY = "game_ready"
+NVIDIA_BRANCH_STUDIO = "studio"
+
+
+def normalize_nvidia_driver_branch(branch: str) -> str:
+    """Normalisiert den gewünschten NVIDIA-Treiberzweig auf 'game_ready' oder 'studio'."""
+    low = str(branch or "").strip().lower()
+    if low in ("studio", "sd", "creator", "1"):
+        return NVIDIA_BRANCH_STUDIO
+    return NVIDIA_BRANCH_GAME_READY
+
+
+def nvidia_branch_label_de(branch: str) -> str:
+    """Gibt die deutsche Bezeichnung für den NVIDIA-Treiberzweig zurück."""
+    return "Studio" if normalize_nvidia_driver_branch(branch) == NVIDIA_BRANCH_STUDIO else "Game Ready"
+
+
 def search_nvidia_direct_updates(
     inventory: SystemInventory,
     progress_cb: Optional[Callable[[str], None]] = None,
+    driver_branch: str = NVIDIA_BRANCH_GAME_READY,
 ) -> tuple[list[UpdateCandidate], str]:
     """Sucht für erkannte NVIDIA-Grafikkarten direkt bei NVIDIA nach den neuesten WHQL-Treibern."""
     nvidia_gpus = [
@@ -328,8 +346,10 @@ def search_nvidia_direct_updates(
     if not nvidia_gpus:
         return [], "Keine NVIDIA-Grafikkarte erkannt."
 
+    branch = normalize_nvidia_driver_branch(driver_branch)
+    branch_label = nvidia_branch_label_de(branch)
     if progress_cb:
-        progress_cb("Frage NVIDIA direkt nach aktuellen WHQL-Treibern ab...")
+        progress_cb(f"Frage NVIDIA direkt nach aktuellen {branch_label}-WHQL-Treibern ab...")
 
     try:
         prod_table = _fetch_nvidia_product_table()
@@ -339,6 +359,25 @@ def search_nvidia_direct_updates(
     candidates: list[UpdateCandidate] = []
     seen_urls: set[str] = set()
     seen_gpu_ids: set[str] = set()
+
+    def _query_nvidia_branch(psid: str, pfid: str, crd: int) -> list[tuple[tuple[int, ...], str, dict]]:
+        api_url = NVIDIA_DRIVER_API.format(psid=psid, pfid=pfid, crd=crd)
+        req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        ids_list = payload.get("IDS") or []
+        valid: list[tuple[tuple[int, ...], str, dict]] = []
+        for entry in ids_list:
+            di = (entry or {}).get("downloadInfo") or {}
+            if str(di.get("IsWHQL", "0")) != "1" or str(di.get("IsBeta", "0")) == "1":
+                continue
+            dl_url_c = (di.get("DownloadURL") or "").strip()
+            ver_c = (di.get("Version") or "").strip()
+            if not ver_c or not dl_url_c or not is_official_vendor_url(dl_url_c, "NVIDIA"):
+                continue
+            iso_date_c = parse_vendor_date(di.get("ReleaseDateTime") or "")
+            valid.append((parse_version_tuple(ver_c), iso_date_c, di))
+        return valid
 
     for gpu in nvidia_gpus:
         inst_key = (gpu.instance_id or "").upper()
@@ -351,30 +390,20 @@ def search_nvidia_direct_updates(
         is_nv_oem = (not gpu.is_inbox) and ("nvidia" in (gpu.driver_provider or "").lower() or not gpu.driver_provider)
         cur_nv_ver = windows_ver_to_nvidia_ver(gpu.driver_version) if is_nv_oem else ""
 
-        # Game Ready (crd=0) direkt von NVIDIA abfragen
-        api_url = NVIDIA_DRIVER_API.format(psid=psid, pfid=pfid, crd=0)
+        effective_branch = branch
+        fallback_note = ""
+        valid_entries: list[tuple[tuple[int, ...], str, dict]] = []
         try:
-            req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if branch == NVIDIA_BRANCH_STUDIO:
+                valid_entries = _query_nvidia_branch(psid, pfid, crd=1)
+                if not valid_entries:
+                    valid_entries = _query_nvidia_branch(psid, pfid, crd=0)
+                    effective_branch = NVIDIA_BRANCH_GAME_READY
+                    fallback_note = "Kein Studio-Treiber für diese GPU — Game Ready verwendet. "
+            else:
+                valid_entries = _query_nvidia_branch(psid, pfid, crd=0)
         except Exception:
             continue
-
-        ids_list = payload.get("IDS") or []
-        if not ids_list:
-            continue
-
-        valid_entries: list[tuple[tuple[int, ...], str, dict]] = []
-        for entry in ids_list:
-            di = (entry or {}).get("downloadInfo") or {}
-            if str(di.get("IsWHQL", "0")) != "1" or str(di.get("IsBeta", "0")) == "1":
-                continue
-            dl_url_c = (di.get("DownloadURL") or "").strip()
-            ver_c = (di.get("Version") or "").strip()
-            if not ver_c or not dl_url_c or not is_official_vendor_url(dl_url_c, "NVIDIA"):
-                continue
-            iso_date_c = parse_vendor_date(di.get("ReleaseDateTime") or "")
-            valid_entries.append((parse_version_tuple(ver_c), iso_date_c, di))
 
         if not valid_entries:
             continue
@@ -398,14 +427,18 @@ def search_nvidia_direct_updates(
         if inst_key:
             seen_gpu_ids.add(inst_key)
 
+        eff_label = nvidia_branch_label_de(effective_branch)
+        default_name = (
+            "NVIDIA Studio-Treiber" if effective_branch == NVIDIA_BRANCH_STUDIO else "GeForce Game Ready-Treiber"
+        )
         size_b = _parse_size_string_to_bytes(di.get("DownloadURLFileSize") or "")
-        drv_name = urllib.parse.unquote(di.get("NameLocalized") or di.get("Name") or "GeForce Game Ready-Treiber")
-        status_note = f"Neuerer offizieller NVIDIA WHQL-Treiber verfügbar ({cur_nv_ver} -> {new_ver})."
+        drv_name = urllib.parse.unquote(di.get("NameLocalized") or di.get("Name") or default_name)
+        status_note = f"Neuerer offizieller NVIDIA {eff_label}-WHQL-Treiber verfügbar ({cur_nv_ver} -> {new_ver})."
 
         candidates.append(
             UpdateCandidate(
-                update_id=f"nvidia-whql-{di.get('ID') or new_ver}",
-                title=f"{drv_name} {new_ver} (WHQL)",
+                update_id=f"nvidia-whql-{effective_branch}-{di.get('ID') or new_ver}",
+                title=f"{drv_name} {new_ver} ({eff_label} · WHQL)",
                 source="NVIDIA Direkt (WHQL)",
                 device_name=gpu.description,
                 device_instance_id=gpu.instance_id,
@@ -422,17 +455,17 @@ def search_nvidia_direct_updates(
                 reboot_required=False,
                 catalog_download_urls=[dl_url],
                 protection_tier=ProtectionTier.SYSTEM_SENSITIVE,
-                notes=f"{status_note} Direkter Download von NVIDIA ({urllib.parse.urlparse(dl_url).hostname}).",
+                notes=f"{fallback_note}{status_note} Direkter Download von NVIDIA ({urllib.parse.urlparse(dl_url).hostname}).",
             )
         )
 
     msg = (
-        "1 direkter NVIDIA WHQL-Treiber gefunden."
+        f"1 direkter NVIDIA {branch_label}-WHQL-Treiber gefunden."
         if len(candidates) == 1
         else (
-            f"{len(candidates)} direkte NVIDIA WHQL-Treiber gefunden."
+            f"{len(candidates)} direkte NVIDIA {branch_label}-WHQL-Treiber gefunden."
             if candidates
-            else "NVIDIA-Treiber ist bereits auf dem neuesten offiziellen WHQL-Stand."
+            else f"NVIDIA-Treiber ({branch_label}) ist bereits auf dem neuesten offiziellen WHQL-Stand."
         )
     )
     return candidates, msg

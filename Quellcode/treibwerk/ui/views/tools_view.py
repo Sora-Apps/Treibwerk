@@ -25,10 +25,11 @@ from PyQt6.QtWidgets import (
 )
 
 from treibwerk.config import CM_PROBLEM_CODES_DE, get_class_display_name_de
+from treibwerk.core.hardware_id_resolver import format_device_with_hardware_hint
 from treibwerk.core.game_components import GameComponentInfo
 from treibwerk.core.scanner import SystemInventory
 from treibwerk.models import CleanupAssessment, DeviceInfo, SystemHealthReport, format_bytes_de
-from treibwerk.ui.theme import StatCard, create_category_pixmap, create_tool_tile_pixmap, detect_icon_vendor, get_palette
+from treibwerk.ui.theme import StatCard, create_category_pixmap, create_tool_tile_pixmap, detect_icon_vendor, format_tooltip, get_palette
 
 
 class _ToolTileFrame(QFrame):
@@ -172,6 +173,7 @@ class ToolsView(QWidget):
         if subtitle:
             s = QLabel(subtitle)
             s.setProperty("role", "muted")
+            s.setWordWrap(True)
             txt_col.addWidget(s)
         lay.addLayout(txt_col, 1)
         return w
@@ -472,7 +474,7 @@ class ToolsView(QWidget):
 
             k_lbl = QLabel(label_txt)
             k_lbl.setProperty("role", "muted")
-            k_lbl.setFixedWidth(135)
+            k_lbl.setFixedWidth(150)
             k_lbl.setStyleSheet("font-size: 12px;")
             r_lay.addWidget(k_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
@@ -529,6 +531,45 @@ class ToolsView(QWidget):
         sec_lay.addStretch(1)
         cols_row.addWidget(sec_card, 2)
         lay.addLayout(cols_row)
+
+        # 2b. GPU-, Gaming- & Plattform-Status (rBAR, HAGS, WDDM, TPM)
+        gpu_card = QFrame()
+        gpu_card.setObjectName("Card")
+        g_lay = QVBoxLayout(gpu_card)
+        g_lay.setContentsMargins(16, 12, 16, 12)
+        g_lay.setSpacing(10)
+
+        g_hdr = QLabel("GPU-, Gaming- & Plattform-Status")
+        g_hdr.setProperty("role", "section")
+        g_lay.addWidget(g_hdr)
+
+        g_div = QFrame()
+        g_div.setObjectName("SidebarDivider")
+        g_lay.addWidget(g_div)
+
+        def _make_gpu_badge_col(label_txt: str) -> QLabel:
+            col = QVBoxLayout()
+            col.setSpacing(4)
+            k_lbl = QLabel(label_txt)
+            k_lbl.setProperty("role", "muted")
+            k_lbl.setStyleSheet("font-size: 11px;")
+            col.addWidget(k_lbl)
+
+            b_lbl = QLabel("-")
+            b_lbl.setProperty("badge", "muted")
+            b_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            col.addWidget(b_lbl, 0, Qt.AlignmentFlag.AlignLeft)
+            g_grid.addLayout(col, 1)
+            return b_lbl
+
+        g_grid = QHBoxLayout()
+        g_grid.setSpacing(14)
+        self.badge_si_rbar = _make_gpu_badge_col("Resizable BAR / SAM")
+        self.badge_si_hags = _make_gpu_badge_col("GPU-Planung (HAGS)")
+        self.badge_si_wddm = _make_gpu_badge_col("WDDM-Treiber")
+        self.badge_si_tpm = _make_gpu_badge_col("TPM-Sicherheitschip")
+        g_lay.addLayout(g_grid)
+        lay.addWidget(gpu_card)
 
         # 3. Export- & Kopierleiste
         act_card = QFrame()
@@ -665,12 +706,24 @@ class ToolsView(QWidget):
                 dev.problem_code,
                 (f"Code {dev.problem_code}", "Geräteproblem erkannt."),
             )
-            self.tbl_problems.setItem(r, 0, QTableWidgetItem(dev.description))
+            disp_name = format_device_with_hardware_hint(dev.description, dev.resolved_hardware_hint)
+            it_name = QTableWidgetItem(disp_name)
+            tip_parts = [disp_name]
+            if dev.hardware_ids:
+                tip_parts.append(f"Hardware-ID: {dev.hardware_ids[0]}")
+            if dev.instance_id:
+                tip_parts.append(f"Instanz: {dev.instance_id}")
+            it_name.setToolTip(format_tooltip(tip_parts))
+            self.tbl_problems.setItem(r, 0, it_name)
             self.tbl_problems.setItem(r, 1, QTableWidgetItem(cls_de))
             it_c = QTableWidgetItem(code_title)
             it_c.setForeground(QColor("#C25B5B"))
             self.tbl_problems.setItem(r, 2, it_c)
-            self.tbl_problems.setItem(r, 3, QTableWidgetItem(code_desc))
+            if dev.problem_code == 28 and dev.resolved_hardware_hint:
+                code_desc = f"{code_desc} ({dev.resolved_hardware_hint})"
+            it_d = QTableWidgetItem(code_desc)
+            it_d.setToolTip(code_desc)
+            self.tbl_problems.setItem(r, 3, it_d)
 
     def set_incompatible_drivers(self, rows: list[dict[str, str]]) -> None:
         self.lbl_incomp_info.setText(
@@ -772,6 +825,35 @@ class ToolsView(QWidget):
         else:
             self._set_badge(self.badge_si_restore, "Unbekannt", "muted")
 
+        # GPU-, Gaming- & Plattform-Badges aktualisieren
+        if health.resizable_bar_enabled is True:
+            rbar_txt, rbar_kind = "Aktiv", "whql"
+        elif health.resizable_bar_enabled is False:
+            rbar_txt, rbar_kind = "Deaktiviert", "muted"
+        else:
+            rbar_txt, rbar_kind = "Unbekannt", "muted"
+        self._set_badge(self.badge_si_rbar, rbar_txt, rbar_kind)
+
+        if health.hags_enabled is True:
+            hags_txt, hags_kind = "Aktiv", "whql"
+        elif health.hags_enabled is False:
+            hags_txt, hags_kind = "Deaktiviert", "muted"
+        else:
+            hags_txt, hags_kind = "Standard", "muted"
+        self._set_badge(self.badge_si_hags, hags_txt, hags_kind)
+
+        wddm_txt = health.wddm_version or "-"
+        self._set_badge(self.badge_si_wddm, wddm_txt, "accent" if health.wddm_version else "muted")
+
+        if health.tpm_present is True:
+            tpm_txt = f"Aktiv ({health.tpm_version})" if health.tpm_version else "Aktiv"
+            tpm_kind = "whql"
+        elif health.tpm_present is False:
+            tpm_txt, tpm_kind = "Deaktiviert", "warn"
+        else:
+            tpm_txt, tpm_kind = "Unbekannt", "muted"
+        self._set_badge(self.badge_si_tpm, tpm_txt, tpm_kind)
+
         # Klartext-Zusammenfassung für die Zwischenablage
         self._sysinfo_plaintext = "\n".join([
             f"Betriebssystem:   {os_str}",
@@ -782,6 +864,10 @@ class ToolsView(QWidget):
             f"System-Score:     {health.health_score} / 100",
             f"HVCI-Schutz:      {'Aktiv' if health.hvci_running else 'Deaktiviert'}",
             f"Secure Boot:      {'Aktiv' if health.secure_boot_enabled else ('Deaktiviert' if health.secure_boot_enabled is False else 'Unbekannt')}",
+            f"TPM-Chip:         {tpm_txt}",
+            f"Resizable BAR:    {rbar_txt}",
+            f"GPU-Planung HAGS: {hags_txt}",
+            f"WDDM-Treiber:     {wddm_txt}",
             f"Angeschl. Geräte: {len(inventory.connected_devices)} (Getrennt: {len(inventory.disconnected_devices)})",
             f"DriverStore OEM:  {len(inventory.oem_packages)} Pakete ({cleanable} bereinigbar / {reclaim_txt})",
         ])

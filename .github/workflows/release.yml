@@ -70,8 +70,33 @@ jobs:
             Treibwerk-Setup.exe
             Treibwerk-Setup.exe.sha256
 
-      - name: GitHub Release veröffentlichen
+      - name: Release-Notes aus CHANGELOG.md extrahieren
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        run: |
+          $tagVersion = "${{ github.ref_name }}".TrimStart('v', 'V')
+          $notes = ""
+          if (Test-Path -LiteralPath ".\CHANGELOG.md") {
+            $notes = (python -B -c "import sys; sys.path.insert(0, 'Quellcode'); from pathlib import Path; from treibwerk.core.app_updater import extract_changelog_section; print(extract_changelog_section(Path('CHANGELOG.md').read_text(encoding='utf-8'), sys.argv[1]))" "$tagVersion").Trim()
+          }
+          if ($notes) {
+            Set-Content -LiteralPath ".\release_notes.md" -Value $notes -Encoding UTF8
+            "USE_BODY_PATH=true" >> $env:GITHUB_ENV
+          } else {
+            "USE_BODY_PATH=false" >> $env:GITHUB_ENV
+          }
+
+      - name: GitHub Release veröffentlichen (aus CHANGELOG.md)
+        if: startsWith(github.ref, 'refs/tags/v') && env.USE_BODY_PATH == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release_notes.md
+          files: |
+            Treibwerk-Setup.exe
+            Treibwerk-Setup.exe.sha256
+
+      - name: GitHub Release veröffentlichen (Fallback)
+        if: startsWith(github.ref, 'refs/tags/v') && env.USE_BODY_PATH != 'true'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

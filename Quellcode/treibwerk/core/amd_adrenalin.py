@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import shutil
 import winreg
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -71,6 +71,30 @@ class AmdAdrenalinOptions:
             disable_mpo=False,
             disable_amd_telemetry=False,
         )
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialisiert alle AMD-Installationsoptionen als Dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: object) -> "AmdAdrenalinOptions":
+        """Lädt AMD-Optionen fehlertolerant aus einem Dictionary."""
+        base = cls.full_direct()
+        if not isinstance(data, dict):
+            return base
+        valid_modes = {"full_direct", "driver_only", "interactive"}
+        valid_fields = {f.name for f in fields(cls)}
+        kwargs: dict[str, object] = asdict(base)
+        for key, val in data.items():
+            if key not in valid_fields:
+                continue
+            if key == "install_mode":
+                mode_s = str(val or "").strip()
+                if mode_s in valid_modes:
+                    kwargs[key] = mode_s
+            else:
+                kwargs[key] = bool(val)
+        return cls(**kwargs)  # type: ignore[arg-type]
 
 
 def is_amd_chipset_candidate(candidate: UpdateCandidate) -> bool:

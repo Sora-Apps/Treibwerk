@@ -71,8 +71,9 @@ class SafeCleanupConfirmDialog(QDialog):
 
     def __init__(self, assessments: list[CleanupAssessment], parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Sicherheitsbestätigung — 6-Schichten-Treiberbereinigung")
-        self.resize(740, 500)
+        self.setWindowTitle("Sicherheitsbestätigung — Direkte OEM-Treiberbereinigung")
+        self.resize(780, 520)
+        self.setMinimumSize(700, 480)
         _apply_dialog_titlebar(self, parent)
         self.confirmed_token = ""
 
@@ -84,7 +85,7 @@ class SafeCleanupConfirmDialog(QDialog):
         b_lay = QVBoxLayout(banner)
         lbl_b = QLabel(
             "LETZTE SICHERHEITSPRÜFUNG VOR DER DRIVERSTORE-BEREINIGUNG\n"
-            "• Alle untenstehenden Pakete sind nachweislich NICHT aktiv und NICHT an getrennte Geräte oder Boot-Dienste gebunden.\n"
+            "• Monitore, Drucker, Tastaturen, Mäuse, Windows-Inbox-Treiber sowie aktive Boot-, Sicherheits-, Chipsatz- und Netzwerkpakete bleiben geschützt.\n"
             "• Die Entfernung erfolgt direkt über das Windows-eigene Werkzeug pnputil."
         )
         lbl_b.setWordWrap(True)
@@ -100,7 +101,12 @@ class SafeCleanupConfirmDialog(QDialog):
         tbl = QTableWidget(len(assessments), 5)
         tbl.setHorizontalHeaderLabels(["OEM INF", "Original", "Anbieter", "Größe", "Nachweis"])
         tbl.verticalHeader().setVisible(False)
-        tbl.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        thdr = tbl.horizontalHeader()
+        thdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        thdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        thdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        thdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        thdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         for row, a in enumerate(assessments):
             tbl.setItem(row, 0, QTableWidgetItem(a.package.published_name))
@@ -153,17 +159,21 @@ class NvidiaInstallModeDialog(QDialog):
         size_bytes: int = 0,
         available_components: Optional[set[str]] = None,
         parent: QWidget | None = None,
+        *,
+        initial_options: Optional[NvidiaCleanstallOptions] = None,
     ) -> None:
         super().__init__(parent)
         self.local_exe_path = str(local_exe_path)
         self.available_components = {c.lower() for c in available_components} if available_components else None
         self.selected_mode: str = ""
         self.cleanstall_options: Optional[NvidiaCleanstallOptions] = None
+        self.remember_profile: bool = False
+        self._initial_options = initial_options
 
         self.setWindowTitle("NVIDIA-Treiber installieren")
         self.setWindowIcon(create_app_icon(64))
-        self.resize(700, 480)
-        self.setMinimumSize(660, 440)
+        self.resize(740, 540)
+        self.setMinimumSize(680, 500)
         _apply_dialog_titlebar(self, parent)
 
         root = QVBoxLayout(self)
@@ -227,7 +237,18 @@ class NvidiaInstallModeDialog(QDialog):
         self.pages.addWidget(self._build_page_tweaker())
         root.addWidget(self.pages, 1)
 
-        self._apply_preset(NvidiaCleanstallOptions.gaming(), self.btn_preset_gaming)
+        if self._initial_options is not None:
+            matched_btn = self._matching_preset_button(self._initial_options)
+            self._apply_preset(self._initial_options, matched_btn)
+            if matched_btn is None:
+                for b in (self.btn_preset_minimal, self.btn_preset_gaming, self.btn_preset_full):
+                    b.setProperty("variant", "")
+                    b.style().unpolish(b)
+                    b.style().polish(b)
+                    b.update()
+            self.lbl_saved_profile_badge.setVisible(True)
+        else:
+            self._apply_preset(NvidiaCleanstallOptions.gaming(), self.btn_preset_gaming)
 
     def _build_page_mode(self) -> QWidget:
         page = QWidget()
@@ -349,6 +370,10 @@ class NvidiaInstallModeDialog(QDialog):
             lambda: self._apply_preset(NvidiaCleanstallOptions.full(), self.btn_preset_full)
         )
         preset_row.addWidget(self.btn_preset_full)
+        self.lbl_saved_profile_badge = QLabel("Gespeichertes Profil")
+        self.lbl_saved_profile_badge.setProperty("badge", "nvidia")
+        self.lbl_saved_profile_badge.setVisible(False)
+        preset_row.addWidget(self.lbl_saved_profile_badge)
         preset_row.addStretch()
         lay.addLayout(preset_row)
 
@@ -426,6 +451,10 @@ class NvidiaInstallModeDialog(QDialog):
         cols.addWidget(card_tw, 1)
 
         lay.addLayout(cols, 1)
+
+        self.chk_remember_profile = QCheckBox("Profil für künftige NVIDIA-Updates merken")
+        self.chk_remember_profile.setChecked(True)
+        lay.addWidget(self.chk_remember_profile)
 
         # Fußzeile Seite 1
         foot = QHBoxLayout()
@@ -524,14 +553,34 @@ class NvidiaInstallModeDialog(QDialog):
             disable_hdcp=self.chk_no_hdcp.isChecked(),
         )
 
+    @staticmethod
+    def _matching_preset_button_name(opts: NvidiaCleanstallOptions) -> str:
+        if opts == NvidiaCleanstallOptions.minimal():
+            return "minimal"
+        if opts == NvidiaCleanstallOptions.gaming():
+            return "gaming"
+        if opts == NvidiaCleanstallOptions.full():
+            return "full"
+        return ""
+
+    def _matching_preset_button(self, opts: NvidiaCleanstallOptions) -> Optional[QPushButton]:
+        name = self._matching_preset_button_name(opts)
+        return {
+            "minimal": self.btn_preset_minimal,
+            "gaming": self.btn_preset_gaming,
+            "full": self.btn_preset_full,
+        }.get(name)
+
     def _choose_normal(self) -> None:
         self.cleanstall_options = None
         self.selected_mode = "normal"
+        self.remember_profile = False
         self.accept()
 
     def _choose_cleanstall(self) -> None:
         self.cleanstall_options = self.collect_options()
         self.selected_mode = "cleanstall"
+        self.remember_profile = self.chk_remember_profile.isChecked()
         self.accept()
 
     def _open_driver_folder(self) -> None:
@@ -556,6 +605,7 @@ class AmdInstallModeDialog(QDialog):
         *,
         is_chipset: bool = False,
         is_web_installer: bool = False,
+        initial_options: Optional[AmdAdrenalinOptions] = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -564,11 +614,13 @@ class AmdInstallModeDialog(QDialog):
         self.is_web_installer = bool(is_web_installer)
         self.selected_mode: str = ""
         self.adrenalin_options: Optional[AmdAdrenalinOptions] = None
+        self.remember_profile: bool = False
+        self._initial_options = initial_options
 
         self.setWindowTitle("AMD Adrenalin & Chipsatz installieren")
         self.setWindowIcon(create_app_icon(64))
-        self.resize(800, 440)
-        self.setMinimumSize(760, 410)
+        self.resize(820, 490)
+        self.setMinimumSize(770, 455)
         _apply_dialog_titlebar(self, parent)
 
         root = QVBoxLayout(self)
@@ -630,7 +682,30 @@ class AmdInstallModeDialog(QDialog):
         self.pages.addWidget(self._build_page_tweaker())
         root.addWidget(self.pages, 1)
 
-        self._apply_preset(AmdAdrenalinOptions.full_direct(), self.btn_preset_full)
+        if self._initial_options is not None:
+            opts = self._initial_options
+            mode = opts.install_mode
+            if (self.is_chipset or self.is_web_installer) and mode == "driver_only":
+                mode = "full_direct"
+            btn_map = {
+                "full_direct": self.btn_preset_full,
+                "driver_only": self.btn_preset_driver_only,
+                "interactive": self.btn_preset_assistant,
+            }
+            target_btn = btn_map.get(mode, self.btn_preset_full)
+            effective_opts = AmdAdrenalinOptions(
+                install_mode=mode,
+                include_hdmi_audio=opts.include_hdmi_audio,
+                auto_reboot=opts.auto_reboot,
+                enable_msi_mode=opts.enable_msi_mode,
+                disable_ulps=opts.disable_ulps,
+                disable_mpo=opts.disable_mpo,
+                disable_amd_telemetry=opts.disable_amd_telemetry,
+            )
+            self._apply_preset(effective_opts, target_btn)
+            self.lbl_saved_profile_badge.setVisible(True)
+        else:
+            self._apply_preset(AmdAdrenalinOptions.full_direct(), self.btn_preset_full)
 
     def _build_page_mode(self) -> QWidget:
         page = QWidget()
@@ -765,6 +840,10 @@ class AmdInstallModeDialog(QDialog):
         for b in self._preset_buttons:
             b.setMinimumHeight(28)
             preset_row.addWidget(b)
+        self.lbl_saved_profile_badge = QLabel("Gespeichertes Profil")
+        self.lbl_saved_profile_badge.setProperty("badge", "amd")
+        self.lbl_saved_profile_badge.setVisible(False)
+        preset_row.addWidget(self.lbl_saved_profile_badge)
         preset_row.addStretch()
         lay.addLayout(preset_row)
 
@@ -809,6 +888,10 @@ class AmdInstallModeDialog(QDialog):
         c_lay.addLayout(col_l, 1)
         c_lay.addLayout(col_r, 1)
         lay.addWidget(card, 1)
+
+        self.chk_remember_profile = QCheckBox("Profil für künftige AMD-Updates merken")
+        self.chk_remember_profile.setChecked(True)
+        lay.addWidget(self.chk_remember_profile)
 
         foot = QHBoxLayout()
         foot.setSpacing(8)
@@ -891,11 +974,13 @@ class AmdInstallModeDialog(QDialog):
     def _choose_normal(self) -> None:
         self.adrenalin_options = None
         self.selected_mode = "normal"
+        self.remember_profile = False
         self.accept()
 
     def _choose_direct(self) -> None:
         self.adrenalin_options = self.collect_options()
         self.selected_mode = "direct"
+        self.remember_profile = self.chk_remember_profile.isChecked()
         self.accept()
 
     def _open_driver_folder(self) -> None:
@@ -935,8 +1020,8 @@ class AmdDirectCenterDialog(QDialog):
 
         self.setWindowTitle("AMD Adrenalin & Chipsatz direkt installieren")
         self.setWindowIcon(create_app_icon(64))
-        self.resize(650, 380)
-        self.setMinimumSize(610, 350)
+        self.resize(700, 420)
+        self.setMinimumSize(650, 385)
         _apply_dialog_titlebar(self, parent)
 
         root = QVBoxLayout(self)
@@ -987,6 +1072,7 @@ class AmdDirectCenterDialog(QDialog):
         b_lay.addWidget(lbl_sel)
 
         self.cmb_profile = QComboBox()
+        self.cmb_profile.view().setMinimumWidth(630)
         for key, text in self.PROFILE_ITEMS:
             self.cmb_profile.addItem(text, key)
         self.cmb_profile.setCurrentIndex(0)
@@ -1042,8 +1128,8 @@ class PortableFolderDialog(QDialog):
 
         self.setWindowTitle("Treibwerk — Eigener Ordner erforderlich")
         self.setWindowIcon(create_app_icon(64))
-        self.resize(650, 360)
-        self.setMinimumSize(610, 340)
+        self.resize(680, 400)
+        self.setMinimumSize(630, 365)
         _apply_dialog_titlebar(self, parent)
 
         root = QVBoxLayout(self)
@@ -1407,6 +1493,8 @@ class UpToDateDevicesDialog(QDialog):
                 tip_lines.append(f"Datum: {dt_fmt}")
             if prov and prov not in ("-", "Unknown", "Unbekannt"):
                 tip_lines.append(f"Anbieter: {prov}")
+            if dev.resolved_hardware_hint:
+                tip_lines.append(f"Hardware-Erkennung: {dev.resolved_hardware_hint}")
             if dev.instance_id:
                 tip_lines.append(f"Instanz: {dev.instance_id}")
             tip = format_tooltip(tip_lines)
@@ -1461,7 +1549,8 @@ class UpToDateDevicesDialog(QDialog):
         if dev.original_inf_name and dev.original_inf_name.lower() != drv.lower():
             drv = f"{drv} ({dev.original_inf_name})"
         kind = "Windows-Inbox" if dev.is_inbox else "OEM-Treiber"
-        txt = f"{kind}  ·  Treiber: {drv}  ·  Instanz: {dev.instance_id or '-'}"
+        hint_part = f"  ·  Erkannt: {dev.resolved_hardware_hint}" if dev.resolved_hardware_hint else ""
+        txt = f"{kind}  ·  Treiber: {drv}{hint_part}  ·  Instanz: {dev.instance_id or '-'}"
         self.lbl_detail.setText(txt)
         self.lbl_detail.setToolTip(format_tooltip(txt))
 
@@ -1497,8 +1586,8 @@ class DriverDetailsDialog(QDialog):
 
         self.setWindowTitle("Treiberdetails")
         self.setWindowIcon(create_app_icon(64))
-        self.resize(580, 355)
-        self.setMinimumSize(540, 325)
+        self.resize(620, 415)
+        self.setMinimumSize(560, 375)
         _apply_dialog_titlebar(self, parent)
 
         root = QVBoxLayout(self)

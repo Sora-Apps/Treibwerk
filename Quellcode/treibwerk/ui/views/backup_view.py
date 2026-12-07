@@ -44,6 +44,7 @@ _AUDIT_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("BACKUP", "Sicherung"),
     ("CLEANUP", "Bereinigung"),
     ("TOOLS", "Werkzeuge"),
+    ("APP_UPDATE", "App-Update"),
     ("SYSTEM", "System"),
 )
 

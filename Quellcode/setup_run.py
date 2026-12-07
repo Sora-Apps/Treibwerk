@@ -110,7 +110,7 @@ class InPlaceUpdateDialog(QDialog):
 
         self.setWindowTitle(f"{APP_NAME} — App-Update")
         self.setWindowIcon(create_app_icon(64))
-        self.setFixedSize(460, 175)
+        self.setFixedSize(480, 200)
         apply_windows_titlebar_theme(self, "dark")
 
         root = QVBoxLayout(self)

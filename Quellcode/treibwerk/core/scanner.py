@@ -24,6 +24,7 @@ from treibwerk.config import (
     SYSTEM_SENSITIVE_CLASS_GUIDS,
     TRUSTED_WHQL_SUBJECT_CNS,
 )
+from treibwerk.core.hardware_id_resolver import is_generic_unknown_description, resolve_hardware_id_info
 from treibwerk.models import (
     DeviceInfo,
     DriverPackage,
@@ -413,6 +414,11 @@ def _parse_devices_from_xml(
             prob_status = (dev_el.findtext("ProblemStatus") or "").strip()
 
         is_whql_hint = (signer in TRUSTED_WHQL_SUBJECT_CNS) or is_inbox
+        resolved_hint = ""
+        if prob_code == 28 or is_generic_unknown_description(desc, prob_code):
+            info_res = resolve_hardware_id_info(hwids, comp_ids, inst_id)
+            if info_res is not None:
+                resolved_hint = info_res.summary_de
 
         devices.append(
             DeviceInfo(
@@ -440,6 +446,7 @@ def _parse_devices_from_xml(
                 protection_tier=classify_protection_tier(cls_guid),
                 store_inf_path=store_inf,
                 age_days=_calc_age_days(drv_date),
+                resolved_hardware_hint=resolved_hint,
             )
         )
 

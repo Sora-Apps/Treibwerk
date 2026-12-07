@@ -30,7 +30,7 @@ from treibwerk.core.installer import (
     PORTABLE_MARKER_NAME,
     get_existing_installation,
 )
-from treibwerk.models import TransferProgress, format_bytes_de, format_eta_de, format_speed_de
+from treibwerk.models import TransferProgress, format_bytes_de, format_date_de, format_eta_de, format_speed_de
 
 ALLOWED_GITHUB_API_HOSTS = ("api.github.com",)
 ALLOWED_GITHUB_DOWNLOAD_HOSTS = (
@@ -159,6 +159,89 @@ def update_kind_label_de(kind: str) -> str:
         "minor": "Funktionsupdate (Minor)",
         "patch": "Patch-Update (Fehlerbehebung)",
     }.get(kind, "Aktuell")
+
+
+_CHANGELOG_HEADING_RE = re.compile(
+    r"^\s*##\s+\[?[vV]?(\d+(?:\.\d+)*)\]?(?:\s*[-–—].*)?$"
+)
+_FULL_CHANGELOG_RE = re.compile(
+    r"(?im)^\s*\*\*Full Changelog\*\*\s*:\s*(https://\S+)\s*$"
+)
+
+
+def extract_changelog_section(changelog_text: str, version: str) -> str:
+    """Extrahiert den Markdown-Abschnitt einer bestimmten Version aus CHANGELOG.md."""
+    target = str(version or "").strip().lstrip("vV")
+    if not target or not changelog_text:
+        return ""
+
+    capturing = False
+    collected: list[str] = []
+    for line in str(changelog_text).splitlines():
+        m = _CHANGELOG_HEADING_RE.match(line)
+        if m:
+            found_ver = m.group(1).strip()
+            if found_ver == target:
+                capturing = True
+                continue
+            if capturing:
+                break
+        elif capturing:
+            collected.append(line)
+
+    return "\n".join(collected).strip()
+
+
+def load_local_changelog_notes(version: str = APP_VERSION) -> str:
+    """Liest das lokale Änderungsprotokoll (CHANGELOG.md) für die installierte Version."""
+    candidates = [
+        Path(__file__).resolve().parents[3] / "CHANGELOG.md",
+        Path(sys.executable).resolve().parent / "CHANGELOG.md",
+    ]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                section = extract_changelog_section(
+                    cand.read_text(encoding="utf-8", errors="replace"),
+                    version,
+                )
+                if section:
+                    return section
+        except OSError:
+            continue
+    return ""
+
+
+def format_release_header(info: AppReleaseInfo) -> str:
+    """Formatiert eine saubere Release-Kopfzeile ohne doppelte Versionsangabe."""
+    date_str = format_date_de(info.published_at[:10]) if info.published_at else "-"
+    tag = str(info.tag_name or "").strip()
+    name = str(info.name or "").strip()
+    tag_clean = tag.lstrip("vV")
+    name_clean = name.lstrip("vV")
+
+    if not name or name_clean.lower() == tag_clean.lower():
+        title = f"Treibwerk {tag}" if tag else f"Treibwerk v{info.version}"
+    elif tag and tag_clean and tag_clean not in name:
+        title = f"{name} ({tag})"
+    else:
+        title = name
+
+    return f"{title} · Veröffentlicht: {date_str}"
+
+
+def format_release_notes_markdown(info: AppReleaseInfo) -> str:
+    """Wandelt GitHub-Release-Notes (inkl. Full-Changelog-Link) in sauberes Markdown um."""
+    header = format_release_header(info)
+    raw_body = str(info.body or "").strip()
+    if not raw_body:
+        raw_body = "Keine Versionshinweise hinterlegt."
+    else:
+        raw_body = _FULL_CHANGELOG_RE.sub(
+            r"**Vollständiger Versionsvergleich:** [Auf GitHub ansehen](\1)",
+            raw_body,
+        )
+    return f"### {header}\n\n{raw_body}"
 
 
 def parse_sha256_file(content: str, expected_filename: str = SETUP_ASSET_NAME) -> str:
@@ -375,6 +458,15 @@ def download_and_verify_app_update(
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", release.version or "latest")
     part_path = dst_dir / f"Treibwerk-Setup-{safe_ver}.exe.part"
     final_path = dst_dir / f"Treibwerk-Setup-{safe_ver}.exe"
+
+    # Veraltete Setup-Artefakte im Update-Staging aufräumen
+    for old_file in dst_dir.glob("Treibwerk-Setup-*.exe*"):
+        if old_file.resolve() in (part_path.resolve(), final_path.resolve()):
+            continue
+        try:
+            old_file.unlink()
+        except OSError:
+            pass
 
     headers = {"User-Agent": f"Treibwerk/{release.current_version}"}
 

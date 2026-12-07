@@ -34,11 +34,11 @@ Beim Start von `Treibwerk-Setup.exe` stehen zwei vollwertige Modi zur Wahl:
 1. **Updates**
    - **Sofort-Start ohne Auto-Scan:** Kein automatischer Scan und kein Hintergrund-Traffic beim Programmstart.
    - **Hersteller-WHQL direkt:**
-     - **NVIDIA GeForce** (`*.download.nvidia.com`) inkl. integriertem deutschen **NVIDIA Clean-Install & Tweaker** nach dem Download.
-     - **AMD Radeon & AM4/AM5-Chipsatz** (`drivers.amd.com`) mit **Adrenalin- & Chipsatz-Direkt-Installation**.
+     - **NVIDIA GeForce** (`*.download.nvidia.com`) inkl. umschaltbarem **Game-Ready- / Studio-Zweig**, integriertem deutschen **NVIDIA Clean-Install & Tweaker** und merkfähigem Profil nach dem Download.
+     - **AMD Radeon & AM4/AM5-Chipsatz** (`drivers.amd.com`) mit **Adrenalin- & Chipsatz-Direkt-Installation** und merkfähigem Profil.
      - **Intel DSA** (`dsadata.intel.com` / `downloadmirror.intel.com`) für Grafik, WLAN, LAN, Bluetooth & Systemtreiber — strikt ohne Intel-Bloatware.
    - **Paralleler Alle-Geräte-HWID-Tiefenscan:** Prüft übrige Geräte über **Microsoft Update Catalog & Windows Update (WUA)**, filtert Hersteller-Dubletten sauber aus und prüft strikt nur auf **neuere** Versionen (kein Downgrade, keine Doppelangebote).
-   - **2-Phasen-Ablauf & Übersicht:** Erst alle gewählten Pakete mit Live-Geschwindigkeit herunterladen & signaturprüfen, erst danach transaktional installieren. Die Pop-Out-Ansicht ***Aktuelle Geräte*** zeigt alle aktuellen OEM-/Inbox-Treiber nach Kategorie.
+   - **2-Phasen-Ablauf, Neustart-Erkennung & Übersicht:** Erst alle gewählten Pakete mit Live-Geschwindigkeit herunterladen & signaturprüfen, erst danach transaktional installieren. Erkennt ausstehende Treiber-Neustarts automatisch per Hinweis-Banner; die Pop-Out-Ansicht ***Aktuelle Geräte*** zeigt alle aktuellen OEM-/Inbox-Treiber nach Kategorie.
 
 2. **Bereinigung**
    - **Direkte OEM-DriverStore-Bereinigung:** Entfernt bereinigbare OEM-Pakete via `pnputil /delete-driver /uninstall /force` inkl. Dry-Run-Simulation und Sicherheits-Bestätigungsdialog.
@@ -46,7 +46,7 @@ Beim Start von `Treibwerk-Setup.exe` stehen zwei vollwertige Modi zur Wahl:
 
 3. **Werkzeuge**
    - Symmetrisches **3×3-Werkzeuge-Raster** in zwei Gruppen:
-     - **System-Diagnose & Reparatur (6 Kacheln):** *Geräte-Diagnose*, *Inkompatible Treiber*, *Audiodienst neu starten*, *Netzwerk & DNS leeren*, *Anzeige & Skalierung*, *Systeminformationen*-Dashboard (Hardware, HVCI, Secure Boot & Berichte).
+     - **System-Diagnose & Reparatur (6 Kacheln):** *Geräte-Diagnose* (inkl. Offline-Klartext-Erkennung für unbekannte Code-28-Geräte), *Inkompatible Treiber*, *Audiodienst neu starten*, *Netzwerk & DNS leeren*, *Anzeige & Skalierung*, *Systeminformationen*-Dashboard (Hardware, HVCI, Secure Boot, Resizable BAR, HAGS, WDDM, TPM & Berichte).
      - **Treiber- & Gaming-Werkzeuge (3 Kacheln):** *Spiel-Laufzeiten & DLLs* (Visual C++, DirectX, .NET, Vulkan & OpenAL), *Offline-Treiberpaket* (Netzwerktreiber exportieren & lokale `.inf` installieren), *DriverStore bereinigen*.
 
 4. **Protokoll**
@@ -98,7 +98,7 @@ cd Quellcode
 python run.py
 ```
 
-### Automatisierte Test-Suite (81 Tests, schreibgeschützt fürs OS)
+### Automatisierte Test-Suite (schreibgeschützt fürs OS)
 ```powershell
 cd Quellcode
 python -B -m unittest discover -s tests -v

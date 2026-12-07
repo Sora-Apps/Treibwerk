@@ -78,7 +78,7 @@ class _QuickTileFrame(QFrame):
         self.lbl_icon.setFixedSize(32, 32)
         top.addWidget(self.lbl_icon)
 
-        self.lbl_title = QLabel(title)
+        self.lbl_title = ElidedLabel(title)
         self.lbl_title.setStyleSheet("font-size: 13px; font-weight: 700;")
         top.addWidget(self.lbl_title, 1)
         lay.addLayout(top)
@@ -297,6 +297,7 @@ class UpdatesView(QWidget):
     request_install_game_component = pyqtSignal(object)              # GameComponentInfo
     request_open_sysinfo = pyqtSignal()
     request_open_cleaner = pyqtSignal()
+    request_system_reboot = pyqtSignal()
     navigate_to = pyqtSignal(int)
     returned_to_start = pyqtSignal()
 
@@ -316,10 +317,37 @@ class UpdatesView(QWidget):
         self._theme_mode: str = "dark"
         self._outdated_expanded: bool = True
         self._game_expanded: bool = True
+        self._reboot_dismissed: bool = False
+        self._nvidia_branch: str = "game_ready"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
+
+        # Dezentes Neustart-Hinweis-Banner (nur sichtbar bei ausstehendem Neustart)
+        self.reboot_banner = QFrame()
+        self.reboot_banner.setObjectName("BannerWarn")
+        rb_lay = QHBoxLayout(self.reboot_banner)
+        rb_lay.setContentsMargins(16, 8, 16, 8)
+        rb_lay.setSpacing(10)
+        self.lbl_reboot_msg = QLabel("Windows-Neustart ausstehend.")
+        self.lbl_reboot_msg.setWordWrap(True)
+        rb_lay.addWidget(self.lbl_reboot_msg, 1)
+
+        self.btn_reboot_later = QPushButton("Später")
+        self.btn_reboot_later.setProperty("variant", "ghost")
+        self.btn_reboot_later.setFixedHeight(28)
+        self.btn_reboot_later.clicked.connect(self._dismiss_reboot_banner)
+        rb_lay.addWidget(self.btn_reboot_later)
+
+        self.btn_reboot_now = QPushButton("Jetzt neu starten")
+        self.btn_reboot_now.setProperty("variant", "warning")
+        self.btn_reboot_now.setFixedHeight(28)
+        self.btn_reboot_now.clicked.connect(self.request_system_reboot.emit)
+        rb_lay.addWidget(self.btn_reboot_now)
+
+        self.reboot_banner.setVisible(False)
+        outer.addWidget(self.reboot_banner)
 
         self.mode_stack = QStackedWidget()
         outer.addWidget(self.mode_stack, 1)
@@ -346,10 +374,10 @@ class UpdatesView(QWidget):
         lbl_badge.setProperty("role", "chip_accent")
         meta_row.addWidget(lbl_badge)
         meta_row.addStretch(1)
-        self.b_fast = QLabel("Kein Auto-Scan  ·  NVIDIA, AMD, Intel & Microsoft WHQL-Katalog")
+        self.b_fast = ElidedLabel("Kein Auto-Scan  ·  NVIDIA, AMD, Intel & Microsoft WHQL-Katalog")
         self.b_fast.setProperty("role", "muted")
         self.b_fast.setStyleSheet("font-size: 11px;")
-        meta_row.addWidget(self.b_fast)
+        meta_row.addWidget(self.b_fast, 1)
         hc_lay.addLayout(meta_row)
 
         main_hero = QHBoxLayout()
@@ -941,6 +969,43 @@ class UpdatesView(QWidget):
             self.lbl_hero_title.setText(
                 f"<span style='color:{pal['ok']};'>Alle Gerätetreiber</span> sind aktuell"
             )
+
+    def set_nvidia_branch(self, branch: str) -> None:
+        self._nvidia_branch = "studio" if str(branch or "").strip().lower() == "studio" else "game_ready"
+        nv_lbl = "NVIDIA (Studio)" if self._nvidia_branch == "studio" else "NVIDIA"
+        self.b_fast.setText(f"Kein Auto-Scan  ·  {nv_lbl}, AMD, Intel & Microsoft WHQL-Katalog")
+        self.lbl_hero_sub.setText(f"{nv_lbl}, AMD, Intel & Microsoft WHQL-Katalog · 100 % signaturgeprüft")
+
+    def _dismiss_reboot_banner(self) -> None:
+        self._reboot_dismissed = True
+        self.reboot_banner.setVisible(False)
+
+    def set_reboot_status(
+        self,
+        pending: bool,
+        devices: Optional[list[str]] = None,
+        reasons: Optional[list[str]] = None,
+    ) -> None:
+        if not pending:
+            self._reboot_dismissed = False
+            self.reboot_banner.setVisible(False)
+            return
+        if self._reboot_dismissed:
+            return
+        dev_list = [d for d in (devices or []) if d]
+        reason_list = [r for r in (reasons or []) if r]
+        if dev_list:
+            preview = ", ".join(dev_list[:3])
+            if len(dev_list) > 3:
+                preview += f" (+{len(dev_list) - 3} weitere)"
+            msg = f"Neustart empfohlen: Treiberänderungen warten auf einen Windows-Neustart ({preview})."
+        elif reason_list:
+            msg = f"Neustart empfohlen: {reason_list[0]}."
+        else:
+            msg = "Neustart empfohlen: Ein kürzlich aktualisierter Treiber erfordert einen Windows-Neustart."
+        self.lbl_reboot_msg.setText(msg)
+        self.lbl_reboot_msg.setToolTip("\n".join(dev_list or reason_list))
+        self.reboot_banner.setVisible(True)
 
     def _filtered_candidates(self) -> list[UpdateCandidate]:
         return list(self._candidates)

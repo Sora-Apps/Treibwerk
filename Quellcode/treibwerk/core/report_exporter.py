@@ -118,6 +118,24 @@ def export_html_report(
         if (health and health.secure_boot_enabled is True)
         else ("Aus" if (health and health.secure_boot_enabled is False) else "Unbekannt")
     )
+    rbar_text = (
+        "Aktiv"
+        if (health and health.resizable_bar_enabled is True)
+        else ("Aus" if (health and health.resizable_bar_enabled is False) else "Unbekannt")
+    )
+    hags_text = (
+        "Aktiv"
+        if (health and health.hags_enabled is True)
+        else ("Aus" if (health and health.hags_enabled is False) else "Standard")
+    )
+    tpm_text = (
+        f"Aktiv ({health.tpm_version})" if (health and health.tpm_present is True and health.tpm_version)
+        else ("Aktiv" if (health and health.tpm_present is True) else ("Aus" if (health and health.tpm_present is False) else "Unbekannt"))
+    )
+    wddm_text = (health.wddm_version if (health and health.wddm_version) else "-")
+    reboot_text = (
+        "Neustart ausstehend" if (health and health.reboot_pending) else "Kein Neustart ausstehend"
+    )
     oem_cnt = health.total_oem_packages if health else (len(inventory.oem_packages) if inventory else 0)
     oem_size_b = (
         health.driverstore_oem_size_bytes
@@ -153,9 +171,10 @@ def export_html_report(
   <h1>{e(APP_NAME)} v{e(APP_VERSION)} — System- &amp; WHQL-Sicherheitsbericht</h1>
   <p>Erstellt am {e(datetime.now().strftime('%d.%m.%Y %H:%M:%S'))}</p>
   <div class="grid">
-    <div class="card"><div class="lbl">Gesundheits-Score</div><div class="val" style="color:{score_color}">{score} / 100</div></div>
+    <div class="card"><div class="lbl">Gesundheits-Score</div><div class="val" style="color:{score_color}">{score} / 100</div><div>{e(reboot_text)}</div></div>
     <div class="card"><div class="lbl">Betriebssystem</div><div class="val" style="font-size:16px">{e(health.os_caption if health else '-')}</div><div>{e(health.os_build if health else '')}</div></div>
-    <div class="card"><div class="lbl">HVCI / Secure Boot</div><div class="val" style="font-size:16px">HVCI: {'Aktiv' if (health and health.hvci_running) else 'Inaktiv'}</div><div>Secure Boot: {sb_text}</div></div>
+    <div class="card"><div class="lbl">HVCI / Secure Boot / TPM</div><div class="val" style="font-size:16px">HVCI: {'Aktiv' if (health and health.hvci_running) else 'Inaktiv'}</div><div>Secure Boot: {sb_text} · TPM: {e(tpm_text)}</div></div>
+    <div class="card"><div class="lbl">GPU &amp; Gaming-Status</div><div class="val" style="font-size:16px">{e(wddm_text)}</div><div>rBAR: {rbar_text} · HAGS: {hags_text}</div></div>
     <div class="card"><div class="lbl">DriverStore OEM-Pakete</div><div class="val">{oem_cnt}</div><div>{e(format_bytes_de(oem_size_b))}</div></div>
   </div>
   <h2>Empfehlungen &amp; Sicherheitsstatus</h2>

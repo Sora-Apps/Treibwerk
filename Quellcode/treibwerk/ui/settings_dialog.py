@@ -20,12 +20,12 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -38,7 +38,9 @@ from treibwerk.core.app_updater import (
     classify_update_kind,
     detect_runtime_mode,
     download_and_verify_app_update,
+    format_release_notes_markdown,
     launch_in_place_update,
+    load_local_changelog_notes,
     runtime_mode_label_de,
     update_kind_label_de,
 )
@@ -54,6 +56,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "theme_mode": "dark",
     "remember_window": True,
     "deep_scan_all_devices": True,
+    "nvidia_driver_branch": "game_ready",
     "download_dir": "",
     "backup_dir": "",
     "create_restore_point": True,
@@ -96,7 +99,7 @@ def save_app_settings(audit_db: Optional[AuditDatabase], data: dict[str, Any]) -
 
 
 class SettingsDialog(QDialog):
-    """Schlanker 3-seitiger Einstellungsdialog ohne Ballast."""
+    """4-seitiger Einstellungsdialog ohne Ballast."""
 
     def __init__(self, audit_db: AuditDatabase, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -105,8 +108,8 @@ class SettingsDialog(QDialog):
 
         self.setWindowTitle("Einstellungen")
         self.setWindowIcon(create_app_icon(64))
-        self.resize(720, 470)
-        self.setMinimumSize(640, 420)
+        self.resize(760, 535)
+        self.setMinimumSize(680, 485)
         self._theme_mode = str(self._settings.get("theme_mode", "dark"))
         self._pending_unignore_keys: set[str] = set()
         self._pending_clear_all: bool = False
@@ -242,6 +245,17 @@ class SettingsDialog(QDialog):
 
     def _build_page_drivers(self) -> QWidget:
         w, lay = self._page_shell("Treiber & Sicherung")
+
+        nv_row = QHBoxLayout()
+        nv_row.addWidget(QLabel("NVIDIA-Treiberzweig:"))
+        self.cmb_nvidia_branch = QComboBox()
+        self.cmb_nvidia_branch.addItem("Game Ready (Spiele & aktuelle Releases)", "game_ready")
+        self.cmb_nvidia_branch.addItem("Studio (Kreativ-Apps, Video & Stabilität)", "studio")
+        self.cmb_nvidia_branch.setMinimumWidth(290)
+        nv_row.addWidget(self.cmb_nvidia_branch)
+        nv_row.addStretch()
+        lay.addLayout(nv_row)
+
         lay.addWidget(QLabel("Download-Ordner (heruntergeladene Treiberpakete):"))
         dl_row = QHBoxLayout()
         self.inp_dl_dir = QLineEdit()
@@ -382,15 +396,22 @@ class SettingsDialog(QDialog):
         self.prg_app_update.setVisible(False)
         lay.addWidget(self.prg_app_update)
 
-        self.txt_release_notes = QPlainTextEdit()
+        self.txt_release_notes = QTextBrowser()
         self.txt_release_notes.setReadOnly(True)
-        self.txt_release_notes.setPlaceholderText(
-            "Versionshinweise erscheinen hier, sobald ein Release abgerufen wurde."
-        )
+        self.txt_release_notes.setOpenExternalLinks(True)
         self.txt_release_notes.setStyleSheet(
-            f"QPlainTextEdit {{ background-color: {pal['bg']}; color: {pal['text']}; "
-            f"border: 1px solid {pal['border']}; border-radius: 8px; padding: 8px; }}"
+            f"QTextBrowser {{ background-color: {pal['bg']}; color: {pal['text']}; "
+            f"border: 1px solid {pal['border']}; border-radius: 8px; padding: 10px; }}"
         )
+        local_notes = load_local_changelog_notes(APP_VERSION)
+        if local_notes:
+            self.txt_release_notes.setMarkdown(
+                f"### Treibwerk v{APP_VERSION} (Installierte Version)\n\n{local_notes}"
+            )
+        else:
+            self.txt_release_notes.setPlaceholderText(
+                "Versionshinweise erscheinen hier, sobald ein Release abgerufen wurde."
+            )
         lay.addWidget(self.txt_release_notes, 1)
         return w
 
@@ -418,11 +439,7 @@ class SettingsDialog(QDialog):
         self.prg_app_update.setRange(0, 100)
         self.btn_check_app_update.setEnabled(True)
 
-        date_str = format_date_de(info.published_at[:10]) if info.published_at else "-"
-        body_txt = info.body or "Keine Versionshinweise hinterlegt."
-        self.txt_release_notes.setPlainText(
-            f"{info.name} ({info.tag_name}) · Veröffentlicht: {date_str}\n\n{body_txt}"
-        )
+        self.txt_release_notes.setMarkdown(format_release_notes_markdown(info))
 
         if info.is_update_available:
             size_hint = f" · {format_bytes_de(info.setup_size)}" if info.setup_size > 0 else ""
@@ -643,6 +660,8 @@ class SettingsDialog(QDialog):
         self.chk_remember_win.setChecked(bool(cfg.get("remember_window", True)))
         self.chk_deep_scan.setChecked(bool(cfg.get("deep_scan_all_devices", True)))
 
+        idx_nv = self.cmb_nvidia_branch.findData(cfg.get("nvidia_driver_branch", "game_ready"))
+        self.cmb_nvidia_branch.setCurrentIndex(max(0, idx_nv))
         self.inp_dl_dir.setText(str(cfg.get("download_dir", "")))
         self.inp_bk_dir.setText(str(cfg.get("backup_dir", "")))
         self.chk_rp_dlg.setChecked(bool(cfg.get("create_restore_point", True)))
@@ -655,6 +674,7 @@ class SettingsDialog(QDialog):
             "theme_mode": str(self.cmb_theme_dlg.currentData() or "dark"),
             "remember_window": self.chk_remember_win.isChecked(),
             "deep_scan_all_devices": self.chk_deep_scan.isChecked(),
+            "nvidia_driver_branch": str(self.cmb_nvidia_branch.currentData() or "game_ready"),
             "download_dir": self.inp_dl_dir.text().strip(),
             "backup_dir": self.inp_bk_dir.text().strip(),
             "create_restore_point": self.chk_rp_dlg.isChecked(),

@@ -35,6 +35,35 @@ def _query_system_hardware_and_security() -> dict:
 $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue | Select-Object -First 1
 $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
 $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+$gpuVers = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.DriverVersion } | Where-Object { $_ })
+$rbar = $null
+try {
+    $vcs = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+    $hasDiscrete = $false
+    $foundLargeBar = $false
+    foreach ($vc in $vcs) {
+        if ($vc.PNPDeviceID -and $vc.PNPDeviceID -match '^PCI\\') {
+            $hasDiscrete = $true
+            $memList = @(Get-CimAssociatedInstance -InputObject $vc -ResultClassName Win32_DeviceMemoryAddress -ErrorAction SilentlyContinue)
+            foreach ($m in $memList) {
+                $sz = [uint64]$m.EndingAddress - [uint64]$m.StartingAddress
+                if ($sz -gt 268435456) { $foundLargeBar = $true }
+            }
+        }
+    }
+    if ($hasDiscrete) { $rbar = $foundLargeBar }
+} catch { $rbar = $null }
+$tpmPresent = $null
+$tpmVersion = ''
+try {
+    $tpm = Get-CimInstance -Namespace root\CIMV2\Security\MicrosoftTpm -ClassName Win32_Tpm -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($tpm) {
+        $tpmPresent = [bool]($tpm.IsActivated_InitialValue -or $tpm.IsEnabled_InitialValue)
+        if ($tpm.SpecVersion) {
+            $tpmVersion = ([string]$tpm.SpecVersion).Split(',')[0].Trim()
+        }
+    }
+} catch { $tpmPresent = $null }
 $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1
 $bb = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1
 $dg = Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_DeviceGuard -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -68,6 +97,10 @@ try {
     os_build = if ($os) { "$($os.Version) (Build $($os.BuildNumber))" } else { '' }
     cpu_name = if ($cpu) { ([string]$cpu.Name).Trim() } else { '' }
     gpu_names = $gpus
+    gpu_driver_versions = $gpuVers
+    resizable_bar = $rbar
+    tpm_present = $tpmPresent
+    tpm_version = $tpmVersion
     ram_gb = if ($cs) { [math]::Round(($cs.TotalPhysicalMemory / 1GB), 1) } else { 0 }
     motherboard = if ($bb) { ("$($bb.Manufacturer) $($bb.Product)").Trim() } else { '' }
     secure_boot = $sb
@@ -120,6 +153,98 @@ def _check_system_restore_enabled() -> Optional[bool]:
                 return False
     except OSError:
         return None
+
+
+def _check_hags_enabled() -> Optional[bool]:
+    """Prüft via Registry, ob Hardware-beschleunigte GPU-Planung (HAGS) aktiv ist."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "HwSchMode")
+            iv = int(val)
+            if iv == 2:
+                return True
+            if iv == 1:
+                return False
+            return None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+_WDDM_MAJOR_MAP: dict[int, str] = {
+    33: "WDDM 3.3",
+    32: "WDDM 3.2",
+    31: "WDDM 3.1",
+    30: "WDDM 3.0",
+    29: "WDDM 2.9",
+    27: "WDDM 2.7",
+    26: "WDDM 2.6",
+    25: "WDDM 2.5",
+    24: "WDDM 2.4",
+    23: "WDDM 2.3",
+    22: "WDDM 2.2",
+    21: "WDDM 2.1",
+    20: "WDDM 2.0",
+}
+
+
+def _parse_wddm_from_driver_versions(versions: list[str]) -> str:
+    """Ermittelt die höchste unterstützte WDDM-Version aus den GPU-Treiberversionen."""
+    best_major = 0
+    for ver in versions:
+        parts = [p for p in re.findall(r"\d+", str(ver or ""))]
+        if not parts:
+            continue
+        try:
+            major = int(parts[0])
+        except ValueError:
+            continue
+        # Microsoft Basic Display (10.0.x) nur als letzter Fallback
+        if major == 10 and len(versions) > 1:
+            continue
+        if major in _WDDM_MAJOR_MAP and major > best_major:
+            best_major = major
+    if best_major in _WDDM_MAJOR_MAP:
+        return _WDDM_MAJOR_MAP[best_major]
+    for ver in versions:
+        parts = [p for p in re.findall(r"\d+", str(ver or ""))]
+        if parts and parts[0] == "10":
+            return "Basic Display (WDDM 1.3)"
+    return ""
+
+
+def _detect_pending_reboot(inventory: SystemInventory) -> tuple[bool, list[str], list[str]]:
+    """Erkennt zuverlässig ausstehende Treiber- oder Windows-Neustarts ohne Fehlalarme."""
+    reasons: list[str] = []
+    devices: list[str] = []
+
+    for dev in inventory.connected_devices:
+        if dev.problem_code in (14, 38):
+            devices.append(dev.description)
+
+    if devices:
+        reasons.append("Gerätetreiber wartet auf Neustart (Code 14/38)")
+
+    reboot_keys = (
+        (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+            "Windows Update erfordert einen Neustart",
+        ),
+        (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
+            "Windows-Komponentenwartung (CBS) wartet auf Neustart",
+        ),
+    )
+    for subkey, label in reboot_keys:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey):
+                reasons.append(label)
+        except OSError:
+            pass
+
+    return bool(reasons), reasons, devices
 
 
 def _scan_minidumps() -> list[dict[str, str]]:
@@ -324,10 +449,25 @@ def run_system_health_probe(
     report.secure_boot_enabled = sys_data.get("secure_boot", None)
     report.hvci_running = bool(sys_data.get("hvci_running", False))
     report.hvci_configured = bool(sys_data.get("hvci_configured", False))
+    report.tpm_present = sys_data.get("tpm_present", None)
+    report.tpm_version = str(sys_data.get("tpm_version") or "").strip()
+    rbar_raw = sys_data.get("resizable_bar", None)
+    report.resizable_bar_enabled = bool(rbar_raw) if isinstance(rbar_raw, bool) else None
+    gpu_vers_raw = sys_data.get("gpu_driver_versions", [])
+    gpu_vers = [str(v) for v in gpu_vers_raw if v] if isinstance(gpu_vers_raw, list) else ([str(gpu_vers_raw)] if gpu_vers_raw else [])
+    if not gpu_vers:
+        gpu_vers = [
+            d.driver_version
+            for d in inventory.connected_devices
+            if d.class_name.lower() == "display" and d.driver_version
+        ]
+    report.wddm_version = _parse_wddm_from_driver_versions(gpu_vers)
+    report.hags_enabled = _check_hags_enabled()
     ev_raw = sys_data.get("events", [])
     report.recent_driver_events = ev_raw if isinstance(ev_raw, list) else ([ev_raw] if isinstance(ev_raw, dict) else [])
 
     report.system_restore_enabled = _check_system_restore_enabled()
+    report.reboot_pending, report.reboot_reasons, report.reboot_pending_devices = _detect_pending_reboot(inventory)
     report.minidump_files = _scan_minidumps()
 
     # Problemgeräte & nicht-WHQL OEM-Pakete sammeln

@@ -169,6 +169,7 @@ class DeviceInfo:
     protection_tier: ProtectionTier = ProtectionTier.STANDARD
     store_inf_path: str = ""
     age_days: Optional[int] = None
+    resolved_hardware_hint: str = ""
 
 
 @dataclass
@@ -304,6 +305,14 @@ class SystemHealthReport:
     driver_verifier_active: bool = False
     driver_verifier_flags: str = "0x00000000"
     system_restore_enabled: Optional[bool] = None
+    tpm_present: Optional[bool] = None
+    tpm_version: str = ""
+    hags_enabled: Optional[bool] = None
+    resizable_bar_enabled: Optional[bool] = None
+    wddm_version: str = ""
+    reboot_pending: bool = False
+    reboot_reasons: list[str] = field(default_factory=list)
+    reboot_pending_devices: list[str] = field(default_factory=list)
     total_connected_devices: int = 0
     total_disconnected_devices: int = 0
     total_oem_packages: int = 0
