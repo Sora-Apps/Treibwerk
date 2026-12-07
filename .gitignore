@@ -5,6 +5,7 @@ Daten/
 *.db-shm
 
 # Kompilierte Binaries & Installer-Artefakte
+Release/
 Treibwerk-Setup.exe
 Treibwerk-Setup.exe.sha256
 Treibwerk.exe

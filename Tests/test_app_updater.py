@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from PyQt6.QtWidgets import QApplication
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Quellcode"))
 
 import setup_run
 from treibwerk.config import APP_VERSION, SETUP_ASSET_NAME, SETUP_SHA256_ASSET_NAME

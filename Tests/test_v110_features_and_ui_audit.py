@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
     QTextBrowser,
 )
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Quellcode"))
 
 import setup_run
 from treibwerk.config import APP_VERSION, SETUP_ASSET_NAME
@@ -105,7 +105,7 @@ class TestV110FeaturesAndUiAudit(unittest.TestCase):
         cls.app.setFont(QFont("Segoe UI", 9))
 
     def test_changelog_extraction_header_and_markdown_rendering(self) -> None:
-        repo_root = Path(__file__).resolve().parents[2]
+        repo_root = Path(__file__).resolve().parents[1]
         changelog_path = repo_root / "CHANGELOG.md"
         self.assertTrue(changelog_path.is_file())
         section_110 = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), "1.1.0")
@@ -417,8 +417,8 @@ class TestV110FeaturesAndUiAudit(unittest.TestCase):
             win.close()
 
     def test_expanded_qt_ampersand_ast_audit(self) -> None:
-        ui_root = Path(__file__).resolve().parents[1] / "treibwerk" / "ui"
-        setup_py = Path(__file__).resolve().parents[1] / "setup_run.py"
+        ui_root = Path(__file__).resolve().parents[1] / "Quellcode" / "treibwerk" / "ui"
+        setup_py = Path(__file__).resolve().parents[1] / "Quellcode" / "setup_run.py"
         non_mnemonic = {
             "QLabel",
             "ElidedLabel",

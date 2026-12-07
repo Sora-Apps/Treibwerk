@@ -1,12 +1,13 @@
-﻿# Erzeugt den eigenständigen Treibwerk-Installer (Treibwerk-Setup.exe) im Hauptordner.
+﻿# Erzeugt den eigenständigen Treibwerk-Installer (Release\Treibwerk-Setup.exe).
 # Schritt 1: Multi-Resolution-Icon erzeugen
 # Schritt 2: Vollständige --onedir-Anwendung (Treibwerk.exe + _internal\ mit allen DLLs) bauen
 # Schritt 3: --onedir-Ausgabe als assets\treibwerk_payload.zip verpacken
-# Schritt 4: --onefile-Installer Treibwerk-Setup.exe bauen und ins Hauptverzeichnis verschieben
+# Schritt 4: --onefile-Installer Treibwerk-Setup.exe bauen und nach Release\ verschieben
 # Schritt 5: Temporäre Build-Reste sauber aufräumen
 $ErrorActionPreference = 'Stop'
-$srcRoot = $PSScriptRoot
-$appRoot = Split-Path -Parent $srcRoot
+$appRoot = Split-Path -Parent $PSScriptRoot
+$srcRoot = Join-Path $appRoot 'Quellcode'
+$releaseRoot = Join-Path $appRoot 'Release'
 Set-Location $srcRoot
 
 $oldQpa = $env:QT_QPA_PLATFORM
@@ -84,7 +85,8 @@ print(f'Payload ZIP erstellt: {out_zip} ({count} Dateien, {dlls} DLLs, {out_zip.
     $distSetup = Join-Path $srcRoot 'dist\Treibwerk-Setup.exe'
     if (-not (Test-Path $distSetup)) { throw "Erwartete Setup-Ausgabe fehlt: $distSetup" }
 
-    $targetSetup = Join-Path $appRoot 'Treibwerk-Setup.exe'
+    if (-not (Test-Path $releaseRoot)) { New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null }
+    $targetSetup = Join-Path $releaseRoot 'Treibwerk-Setup.exe'
     if (Test-Path $targetSetup) { Remove-Item -LiteralPath $targetSetup -Force }
     Move-Item -LiteralPath $distSetup -Destination $targetSetup -Force
 
@@ -94,7 +96,7 @@ print(f'Payload ZIP erstellt: {out_zip} ({count} Dateien, {dlls} DLLs, {out_zip.
     [System.IO.File]::WriteAllText($targetSha256, $shaLine, (New-Object System.Text.UTF8Encoding($false)))
 
     Write-Host "[5/5] Räume temporäre Build-Reste auf..." -ForegroundColor Cyan
-    foreach ($tmp in @('build', 'dist', 'Treibwerk.spec', 'Treibwerk-Setup.spec', 'assets\treibwerk_payload.zip')) {
+    foreach ($tmp in @('build', 'dist', 'Treibwerk.spec', 'Treibwerk-Setup.spec', 'assets')) {
         $tp = Join-Path $srcRoot $tmp
         if (Test-Path $tp) { Remove-Item -LiteralPath $tp -Recurse -Force }
     }

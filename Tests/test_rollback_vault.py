@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import QApplication, QCheckBox, QLabel, QPushButton
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Quellcode"))
 
 from treibwerk.core.backup_vault import (
     build_sha256_manifest,

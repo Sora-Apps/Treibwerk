@@ -100,15 +100,14 @@ python run.py
 
 ### Automatisierte Test-Suite (schreibgeschützt fürs OS)
 ```powershell
-cd Quellcode
-python -B -m unittest discover -s tests -v
+python -B -W default -m unittest discover -s Tests -v
 ```
 
 ### Installer (`Treibwerk-Setup.exe` + `.sha256`) neu bauen
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\Quellcode\build_installer.ps1
+powershell -ExecutionPolicy Bypass -File .\Skripte\build_installer.ps1
 ```
-Erstellt die vollständige `--onedir`-App (`Treibwerk.exe` + `_internal\`), verpackt sie in **`Treibwerk-Setup.exe`** inkl. **`Treibwerk-Setup.exe.sha256`** im Hauptordner und bereinigt temporäre Build-Artefakte automatisch.
+Erstellt die vollständige `--onedir`-App (`Treibwerk.exe` + `_internal\`), verpackt sie in **`Release\Treibwerk-Setup.exe`** inkl. **`Release\Treibwerk-Setup.exe.sha256`** und bereinigt temporäre Build-Artefakte automatisch.
 
 ### Portabler Speicherort (`Daten\`)
 Alle Backups, Berichte, Staging-Dateien und das Audit-Protokoll (`treibwerk_audit.db`) liegen portabel in `Daten\` direkt neben `Treibwerk.exe` — es wird **nichts** in `AppData` abgelegt.

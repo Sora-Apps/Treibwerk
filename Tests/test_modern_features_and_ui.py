@@ -798,7 +798,7 @@ class TestModernFeaturesAndUi(unittest.TestCase):
         import ast
         import re
 
-        ui_root = Path(__file__).resolve().parents[1] / "treibwerk" / "ui"
+        ui_root = Path(__file__).resolve().parents[1] / "Quellcode" / "treibwerk" / "ui"
         non_mnemonic = {"QLabel", "ElidedLabel", "_ToolTileFrame", "_QuickTileFrame"}
         mnemonic = {"QPushButton", "QCheckBox", "QRadioButton", "QAction", "addTab"}
 

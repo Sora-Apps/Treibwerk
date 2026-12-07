@@ -41,20 +41,19 @@ jobs:
           pip install -r Quellcode/requirements.txt pyinstaller
 
       - name: Automatisierte Tests ausführen
-        working-directory: Quellcode
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -B -m unittest discover -s tests -v
+        run: python -B -W default -m unittest discover -s Tests -v
 
       - name: Treibwerk-Setup.exe & SHA-256-Prüfsumme bauen
         shell: powershell
-        run: powershell -ExecutionPolicy Bypass -File .\Quellcode\build_installer.ps1
+        run: powershell -ExecutionPolicy Bypass -File .\Skripte\build_installer.ps1
 
       - name: Build-Artefakte & SHA-256 verifizieren
         shell: powershell
         run: |
-          $exe = Resolve-Path .\Treibwerk-Setup.exe
-          $shaFile = Resolve-Path .\Treibwerk-Setup.exe.sha256
+          $exe = Resolve-Path .\Release\Treibwerk-Setup.exe
+          $shaFile = Resolve-Path .\Release\Treibwerk-Setup.exe.sha256
           $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           $content = (Get-Content -LiteralPath $shaFile -Raw).Trim()
           if (-not $content.StartsWith("$actual  Treibwerk-Setup.exe")) {
@@ -67,8 +66,8 @@ jobs:
         with:
           name: Treibwerk-Setup
           path: |
-            Treibwerk-Setup.exe
-            Treibwerk-Setup.exe.sha256
+            Release/Treibwerk-Setup.exe
+            Release/Treibwerk-Setup.exe.sha256
 
       - name: Release-Notes aus CHANGELOG.md extrahieren
         if: startsWith(github.ref, 'refs/tags/v')
@@ -90,8 +89,8 @@ jobs:
         with:
           body_path: release_notes.md
           files: |
-            Treibwerk-Setup.exe
-            Treibwerk-Setup.exe.sha256
+            Release/Treibwerk-Setup.exe
+            Release/Treibwerk-Setup.exe.sha256
 
       - name: GitHub Release veröffentlichen (Fallback)
         if: startsWith(github.ref, 'refs/tags/v') && env.USE_BODY_PATH != 'true'
@@ -99,5 +98,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            Treibwerk-Setup.exe
-            Treibwerk-Setup.exe.sha256
+            Release/Treibwerk-Setup.exe
+            Release/Treibwerk-Setup.exe.sha256
