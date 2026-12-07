@@ -6,6 +6,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -32,8 +33,9 @@ from treibwerk.core.safe_installer import (
 )
 from treibwerk.core.scanner import SystemInventory
 from treibwerk.core.update_engine import search_wua_driver_updates
-from treibwerk.models import AuditEvent, BackupEntry, DeviceInfo, TransferProgress
+from treibwerk.models import AuditEvent, BackupEntry, DeviceInfo, RollbackResult, TransferProgress
 from treibwerk.ui.dialogs import ManualDriverBackupDialog, RollbackConfirmDialog
+from treibwerk.ui.main_window import MainWindow
 from treibwerk.ui.views.backup_view import BackupView
 from treibwerk.ui.views.updates_view import UpdatesView
 from treibwerk.utils.audit_db import AuditDatabase
@@ -400,8 +402,10 @@ class TestRollbackVault(unittest.TestCase):
             )
 
             bv = BackupView()
-            bv.resize(1020, 620)
+            bv.resize(820, 620)
+            bv.show()
             self.assertEqual(bv.tbl_backups.columnCount(), 6)
+            self.assertEqual(bv.tbl_backups.horizontalHeaderItem(4).text(), "Gerät")
             self.assertFalse(bv.btn_rollback_backup.isEnabled())
 
             bv.update_overview([b1], audit_count=1, last_event_time="2026-12-07T13:00:00")
@@ -409,6 +413,8 @@ class TestRollbackVault(unittest.TestCase):
             self.assertTrue(bv.btn_rollback_backup.isEnabled())
             self.assertTrue(bv.btn_verify_backup.isEnabled())
             self.assertEqual(bv.tbl_backups.item(0, 3).text(), "oem55.inf · v23.100.0.4")
+            self.assertEqual(bv.tbl_backups.item(0, 4).text(), "Intel Wi-Fi 6E AX210")
+            self.assertGreaterEqual(bv.tbl_backups.columnWidth(4), 120)
 
             emitted: list[BackupEntry] = []
             bv.request_rollback_backup.connect(emitted.append)
@@ -562,6 +568,99 @@ class TestRollbackVault(unittest.TestCase):
             cands, _msg = search_wua_driver_updates(inventory=inv)
         self.assertEqual(len(cands), 1)
         self.assertEqual(cands[0].update_id, "u-hid")
+
+    def test_main_window_rollback_delete_and_manual_backup_no_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bdir, manifest = _make_signed_backup_dir(root)
+            db = AuditDatabase(root / "audit.db")
+            entry = BackupEntry(
+                backup_id="BKP-MW-1",
+                created_at="2026-12-07T21:48:49",
+                backup_type="PRE_INSTALL_AUTO",
+                label="Vor Update: MediaTek Wi-Fi 6E MT7922 (oem2.inf)",
+                backup_path=str(bdir),
+                published_inf="oem2.inf",
+                device_name="MediaTek Wi-Fi 6E MT7922",
+                device_instance_id=r"PCI\VEN_14C3&DEV_0616",
+                driver_version="3.3.0.918",
+                provider="MediaTek, Inc.",
+                file_count=len(manifest),
+                sha256_manifest=manifest,
+                replaced_by_infs=["oem11.inf"],
+                replaced_by_version="3.6.0.1434",
+            )
+            db.save_backup(entry)
+
+            with patch("treibwerk.ui.main_window.detect_game_components", return_value=[]):
+                win = MainWindow(auto_scan=False, audit_db=db)
+            try:
+                self.assertFalse(win._scan_busy)
+                self.assertEqual(win.backup_view.tbl_backups.rowCount(), 1)
+                self.assertEqual(win.backup_view.tbl_backups.item(0, 4).text(), "MediaTek Wi-Fi 6E MT7922")
+
+                # 1) Klick auf "Treiber zurücksetzen" mit Abbruch im Dialog darf nicht abstürzen
+                with patch(
+                    "treibwerk.ui.main_window.resolve_broken_oem_infs_for_backup",
+                    return_value=(["oem11.inf"], "oem11.inf", "3.6.0.1434"),
+                ), patch(
+                    "treibwerk.ui.main_window.RollbackConfirmDialog.exec",
+                    return_value=0,
+                ):
+                    win.backup_view.btn_rollback_backup.click()
+                    self.app.processEvents()
+
+                # 2) Bestätigtes Rollback über Hintergrund-Worker (ohne echten pnputil-Aufruf)
+                rb_ok = RollbackResult(
+                    success=True,
+                    needs_reboot=False,
+                    removed_infs=["oem11.inf"],
+                    active_driver_after="oem2.inf",
+                    active_version_after="3.3.0.918",
+                    summary="Vorheriger Treiber v3.3.0.918 erfolgreich wiederhergestellt.",
+                )
+                with patch(
+                    "treibwerk.ui.main_window.resolve_broken_oem_infs_for_backup",
+                    return_value=(["oem11.inf"], "oem11.inf", "3.6.0.1434"),
+                ), patch(
+                    "treibwerk.ui.main_window.RollbackConfirmDialog.exec",
+                    return_value=1,
+                ), patch(
+                    "treibwerk.ui.main_window.is_admin",
+                    return_value=True,
+                ), patch(
+                    "treibwerk.ui.main_window.rollback_to_backup",
+                    return_value=rb_ok,
+                ) as mock_rb, patch.object(
+                    win, "_refresh_driverstore_after_cleanup"
+                ) as mock_refresh, patch(
+                    "treibwerk.ui.main_window.QMessageBox.information"
+                ) as mock_info:
+                    win.backup_view.btn_rollback_backup.click()
+                    deadline = time.monotonic() + 5.0
+                    while (win._transfer_busy or win._workers) and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.app.processEvents()
+
+                    self.assertTrue(mock_rb.called)
+                    self.assertTrue(mock_refresh.called)
+                    self.assertTrue(mock_info.called)
+                    self.assertFalse(win._transfer_busy)
+
+                # 3) Löschen & Manuelle Sicherung prüfen ebenfalls _scan_busy ohne AttributeError
+                from PyQt6.QtWidgets import QMessageBox
+                with patch("treibwerk.ui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+                    win._on_request_delete_backup(entry)
+
+                win.inventory = SystemInventory()
+                with patch("treibwerk.ui.main_window.ManualDriverBackupDialog.exec", return_value=0):
+                    win._on_request_manual_backup()
+            finally:
+                for w in list(win._workers):
+                    w.wait(2000)
+                win.close()
+                self.app.processEvents()
 
 
 if __name__ == "__main__":

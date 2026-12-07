@@ -74,6 +74,13 @@ class AuditDatabase:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS driver_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    device_count INTEGER DEFAULT 0,
+                    snapshot_json TEXT NOT NULL
+                );
                 """
             )
             existing_cols = {
@@ -344,3 +351,58 @@ class AuditDatabase:
 
     def clear_ignored_updates(self) -> None:
         self.set_setting("ignored_updates", "[]")
+
+    def save_driver_snapshot(
+        self,
+        devices_data: list[dict[str, object]],
+        *,
+        created_at: str = "",
+        keep_last: int = 12,
+    ) -> int:
+        ts = (created_at or "").strip() or datetime.now().isoformat(timespec="seconds")
+        payload = json.dumps(devices_data, ensure_ascii=False)
+        keep_n = max(1, int(keep_last))
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO driver_snapshots (created_at, device_count, snapshot_json)
+                VALUES (?, ?, ?)
+                """,
+                (ts, len(devices_data), payload),
+            )
+            snap_id = int(cur.lastrowid or 0)
+            conn.execute(
+                """
+                DELETE FROM driver_snapshots
+                WHERE id NOT IN (
+                    SELECT id FROM driver_snapshots ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (keep_n,),
+            )
+            return snap_id
+
+    def get_driver_snapshots(self, limit: int = 12) -> list[dict[str, object]]:
+        lim = max(1, int(limit))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, created_at, device_count, snapshot_json FROM driver_snapshots ORDER BY id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        out: list[dict[str, object]] = []
+        for r in rows:
+            try:
+                devices = json.loads(r["snapshot_json"] or "[]")
+                if not isinstance(devices, list):
+                    devices = []
+            except Exception:
+                devices = []
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "created_at": str(r["created_at"] or ""),
+                    "device_count": int(r["device_count"] or 0),
+                    "devices": [d for d in devices if isinstance(d, dict)],
+                }
+            )
+        return out

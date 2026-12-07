@@ -11,6 +11,7 @@ Sicherheitskette bei JEDER Installation:
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -887,6 +888,88 @@ def cleanup_installed_package_files(item: QueuedDriverDownload) -> int:
                 pass
 
     return removed
+
+
+def _entry_size_bytes(path: Path) -> int:
+    try:
+        if path.is_symlink():
+            return 0
+        if path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            total = 0
+            for root_dir, _dirs, files in os.walk(path, followlinks=False):
+                for fname in files:
+                    fpath = Path(root_dir) / fname
+                    try:
+                        if not fpath.is_symlink():
+                            total += fpath.stat().st_size
+                    except OSError:
+                        pass
+            return total
+    except OSError:
+        pass
+    return 0
+
+
+def get_staging_cache_stats(staging_dir: Optional[Path] = None) -> tuple[int, int]:
+    """Ermittelt Anzahl der Einträge und Gesamtgröße (Bytes) im Download-/Staging-Cache."""
+    root = Path(staging_dir).resolve() if staging_dir is not None else get_staging_dir().resolve()
+    if not root.is_dir():
+        return 0, 0
+    entry_count = 0
+    total_bytes = 0
+    try:
+        for child in root.iterdir():
+            entry_count += 1
+            total_bytes += _entry_size_bytes(child)
+    except OSError:
+        pass
+    return entry_count, total_bytes
+
+
+def clear_staging_cache(
+    staging_dir: Optional[Path] = None,
+    *,
+    audit_db: Optional[AuditDatabase] = None,
+) -> tuple[int, int, list[str]]:
+    """Löscht alle zwischengespeicherten Pakete/Ordner sicher innerhalb des Staging-Ordners."""
+    root = Path(staging_dir).resolve() if staging_dir is not None else get_staging_dir().resolve()
+    if not root.is_dir():
+        return 0, 0, []
+
+    removed_entries = 0
+    freed_bytes = 0
+    errors: list[str] = []
+
+    try:
+        children = list(root.iterdir())
+    except OSError as exc:
+        return 0, 0, [f"Staging-Ordner konnte nicht gelesen werden: {exc}"]
+
+    for child in children:
+        if child.is_symlink() or not _is_strictly_inside_staging(child, root):
+            continue
+        sz = _entry_size_bytes(child)
+        try:
+            if child.is_dir():
+                shutil.rmtree(child)
+            elif child.exists():
+                child.unlink()
+            removed_entries += 1
+            freed_bytes += sz
+        except OSError as exc:
+            errors.append(f"{child.name}: {exc}")
+
+    if audit_db is not None and removed_entries > 0:
+        audit_db.log(
+            "CLEANUP",
+            "Download-Cache geleert",
+            str(root),
+            f"{removed_entries} Eintrag/Einträge entfernt ({freed_bytes} Bytes)",
+            "SUCCESS" if not errors else "WARNING",
+        )
+    return removed_entries, freed_bytes, errors
 
 
 def install_downloaded_batch(

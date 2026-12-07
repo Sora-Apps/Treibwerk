@@ -27,7 +27,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from treibwerk.config import get_data_root
+from treibwerk.config import get_class_display_name_de, get_data_root
+from treibwerk.core.driver_history import DriverChangeEntry, SnapshotDiffResult
 from treibwerk.core.scanner import SystemInventory
 from treibwerk.models import (
     AuditEvent,
@@ -93,12 +94,15 @@ class BackupView(QWidget):
     request_verify_backup = pyqtSignal(object)     # BackupEntry
     request_delete_backup = pyqtSignal(object)     # BackupEntry
     request_manual_backup = pyqtSignal()
+    request_save_snapshot = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._all_audit_events: list[AuditEvent] = []
         self._visible_audit_events: list[AuditEvent] = []
         self._visible_backups: list[BackupEntry] = []
+        self._snapshot_diff: Optional[SnapshotDiffResult] = None
+        self._visible_history: list[DriverChangeEntry] = []
         self._busy: bool = False
         self._theme_mode: str = "dark"
 
@@ -194,7 +198,7 @@ class BackupView(QWidget):
 
         self.tbl_backups = QTableWidget(0, 6)
         self.tbl_backups.setHorizontalHeaderLabels(
-            ["Zeitpunkt", "Typ", "Vorheriger Treiber", "Ersetzt durch", "Bezeichnung", "Status"]
+            ["Zeitpunkt", "Typ", "Vorheriger Treiber", "Ersetzt durch", "Gerät", "Status"]
         )
         self.tbl_backups.verticalHeader().setVisible(False)
         self.tbl_backups.setAlternatingRowColors(True)
@@ -205,18 +209,20 @@ class BackupView(QWidget):
         self.tbl_backups.setWordWrap(False)
         bhdr = self.tbl_backups.horizontalHeader()
         bhdr.setStretchLastSection(False)
+        bhdr.setMinimumSectionSize(56)
         bhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl_backups.setColumnWidth(0, 128)
+        self.tbl_backups.setColumnWidth(0, 116)
         bhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        self.tbl_backups.setColumnWidth(1, 105)
+        self.tbl_backups.setColumnWidth(1, 88)
         bhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.tbl_backups.setColumnWidth(2, 165)
+        self.tbl_backups.setColumnWidth(2, 145)
         bhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.tbl_backups.setColumnWidth(3, 145)
+        self.tbl_backups.setColumnWidth(3, 135)
         bhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         bhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.tbl_backups.setColumnWidth(5, 108)
+        self.tbl_backups.setColumnWidth(5, 92)
         self.tbl_backups.itemSelectionChanged.connect(self._update_backup_action_state)
+        self.tbl_backups.cellDoubleClicked.connect(self._on_backup_double_clicked)
         self.tbl_backups.setVisible(False)
         v_lay.addWidget(self.tbl_backups, 1)
 
@@ -335,6 +341,7 @@ class BackupView(QWidget):
         t2_lay.addWidget(detail_card)
 
         self.tabs.addTab(t2, "Sicherheitsprotokoll")
+        self.tabs.addTab(self._build_history_tab(), "Treiber-Verlauf")
 
     def selected_audit_category(self) -> str:
         return str(self.cmb_cat.currentData() or "ALLE")
@@ -416,12 +423,17 @@ class BackupView(QWidget):
                 status_txt = "Ordner fehlt"
                 status_col = pal["danger"]
 
+            status_tip = (
+                f"Zurückgesetzt am {_format_timestamp_de(entry.restored_at)}"
+                if entry.restored_at
+                else status_txt
+            )
             tip = format_tooltip([
                 entry.label,
                 f"Erstellt: {ts_fmt}",
                 f"Vorheriger Treiber: {oem_ver}",
                 f"Ersetzt durch: {repl_txt}",
-                f"Status: {status_txt}",
+                f"Status: {status_tip}",
             ])
 
             it_ts = QTableWidgetItem(ts_fmt)
@@ -432,7 +444,7 @@ class BackupView(QWidget):
             it_prev.setToolTip(tip)
             it_repl = QTableWidgetItem(repl_txt)
             it_repl.setToolTip(tip)
-            it_lbl = QTableWidgetItem(entry.label)
+            it_lbl = QTableWidgetItem(entry.device_name or entry.label)
             it_lbl.setToolTip(tip)
             it_stat = QTableWidgetItem(status_txt)
             it_stat.setForeground(QColor(status_col))
@@ -483,6 +495,10 @@ class BackupView(QWidget):
         entry = self.selected_backup()
         if entry is not None:
             self.request_rollback_backup.emit(entry)
+
+    def _on_backup_double_clicked(self, _row: int, _col: int) -> None:
+        if self.btn_rollback_backup.isEnabled():
+            self._emit_rollback_selected()
 
     def _emit_verify_selected(self) -> None:
         entry = self.selected_backup()
@@ -565,10 +581,364 @@ class BackupView(QWidget):
             score_col = pal["ok"] if last_score >= 85 else (pal["warn"] if last_score >= 60 else pal["danger"])
             self.card_sys.lbl_value.setStyleSheet(f"font-size: 22px; font-weight: 700; color: {score_col};")
         self._render_audit_table()
+        self._render_history_table()
+
+    def _build_history_tab(self) -> QWidget:
+        t3 = QWidget()
+        t3_lay = QVBoxLayout(t3)
+        t3_lay.setContentsMargins(12, 12, 12, 12)
+        t3_lay.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        lbl_h = QLabel("Treiber-Verlauf (Snapshot-Vergleich)")
+        lbl_h.setProperty("role", "section")
+        hdr.addWidget(lbl_h)
+        hdr.addStretch(1)
+
+        hdr.addWidget(QLabel("Filter:"))
+        self.cmb_history_filter = QComboBox()
+        self.cmb_history_filter.setMinimumWidth(190)
+        self.cmb_history_filter.addItem("Alle Änderungen", "ALL")
+        self.cmb_history_filter.addItem("Nur Treiberwechsel", "SWAPS")
+        self.cmb_history_filter.addItem("Nur Extern / Windows Update", "EXTERNAL")
+        self.cmb_history_filter.currentIndexChanged.connect(self._render_history_table)
+        hdr.addWidget(self.cmb_history_filter)
+
+        self.btn_save_snapshot = QPushButton("Snapshot speichern")
+        self.btn_save_snapshot.setToolTip("Speichert den aktuellen Geräte- & Treiberstand als Vergleichspunkt")
+        self.btn_save_snapshot.setEnabled(False)
+        self.btn_save_snapshot.clicked.connect(self.request_save_snapshot.emit)
+        hdr.addWidget(self.btn_save_snapshot)
+        t3_lay.addLayout(hdr)
+
+        info_box = QFrame()
+        info_box.setObjectName("BannerInfo")
+        ib_lay = QHBoxLayout(info_box)
+        ib_lay.setContentsMargins(12, 8, 12, 8)
+        self.lbl_history_summary = QLabel(
+            "Noch keine zwei Systemscans vorhanden — ab dem zweiten Scan zeigt Treibwerk automatisch, "
+            "welche Treiber durch Treibwerk oder Windows Update verändert wurden."
+        )
+        self.lbl_history_summary.setProperty("role", "muted")
+        self.lbl_history_summary.setWordWrap(True)
+        ib_lay.addWidget(self.lbl_history_summary, 1)
+        t3_lay.addWidget(info_box)
+
+        self.tbl_history = QTableWidget(0, 6)
+        self.tbl_history.setHorizontalHeaderLabels(
+            ["Änderung", "Gerät", "Vorher", "Aktuell", "Quelle", "Kategorie"]
+        )
+        self.tbl_history.verticalHeader().setVisible(False)
+        self.tbl_history.setAlternatingRowColors(True)
+        self.tbl_history.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_history.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_history.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.tbl_history.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tbl_history.setWordWrap(False)
+        hhdr = self.tbl_history.horizontalHeader()
+        hhdr.setMinimumSectionSize(60)
+        hhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_history.setColumnWidth(0, 104)
+        hhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.tbl_history.setColumnWidth(2, 130)
+        hhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.tbl_history.setColumnWidth(3, 130)
+        hhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_history.setColumnWidth(4, 156)
+        hhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self.tbl_history.setColumnWidth(5, 112)
+        t3_lay.addWidget(self.tbl_history, 1)
+        return t3
+
+    def set_snapshot_diff(
+        self,
+        diff: Optional[SnapshotDiffResult],
+        *,
+        snapshot_count: int = 0,
+        can_save_snapshot: bool = False,
+    ) -> None:
+        self._snapshot_diff = diff
+        self.btn_save_snapshot.setEnabled(bool(can_save_snapshot))
+        if diff is None or not diff.has_previous_snapshot:
+            if snapshot_count == 1:
+                self.lbl_history_summary.setText(
+                    f"Erster Basis-Snapshot gespeichert ({_format_timestamp_de(diff.current_timestamp) if diff else '-'}) — "
+                    "beim nächsten Systemscan werden Änderungen durch Windows Update oder Treibwerk hier aufgelistet."
+                )
+            else:
+                self.lbl_history_summary.setText(
+                    "Noch keine System-Snapshots vorhanden — führen Sie einen Systemscan durch, um den Treiber-Verlauf zu starten."
+                )
+        else:
+            prev_de = _format_timestamp_de(diff.previous_timestamp)
+            curr_de = _format_timestamp_de(diff.current_timestamp)
+            if not diff.changes:
+                self.lbl_history_summary.setText(
+                    f"Keine Treiberänderungen seit dem letzten Snapshot ({prev_de} → {curr_de})."
+                )
+            else:
+                self.lbl_history_summary.setText(
+                    f"Vergleich {prev_de} → {curr_de}: {len(diff.changes)} Änderung(en) erkannt "
+                    f"({diff.driver_swap_count} Treiberwechsel, {diff.external_change_count} extern / Windows Update)."
+                )
+        self._render_history_table()
+
+    def _render_history_table(self) -> None:
+        diff = self._snapshot_diff
+        if diff is None or not diff.has_previous_snapshot:
+            self._visible_history = []
+            self.tbl_history.setRowCount(0)
+            return
+
+        flt = str(self.cmb_history_filter.currentData() or "ALL")
+        rows: list[DriverChangeEntry] = []
+        for c in diff.changes:
+            if flt == "SWAPS" and c.change_type not in ("UPDATED", "DOWNGRADED", "CHANGED"):
+                continue
+            if flt == "EXTERNAL" and c.origin == "Treibwerk":
+                continue
+            rows.append(c)
+
+        self._visible_history = rows
+        self.tbl_history.setRowCount(len(rows))
+        pal = get_palette(self._theme_mode)
+        type_meta = {
+            "UPDATED": ("Aktualisiert", pal["ok"]),
+            "DOWNGRADED": ("Downgrade", pal["warn"]),
+            "CHANGED": ("Gewechselt", pal["cyan"]),
+            "ADDED": ("Neu erkannt", pal["accent"]),
+            "REMOVED": ("Entfernt", pal["danger"]),
+        }
+        for r, chg in enumerate(rows):
+            lbl_type, col_hex = type_meta.get(chg.change_type, (chg.change_type, pal["text_sec"]))
+            old_txt = (
+                f"{chg.old_driver} · v{chg.old_version}"
+                if (chg.old_driver and chg.old_version)
+                else (f"v{chg.old_version}" if chg.old_version else (chg.old_driver or "-"))
+            )
+            new_txt = (
+                f"{chg.new_driver} · v{chg.new_version}"
+                if (chg.new_driver and chg.new_version)
+                else (f"v{chg.new_version}" if chg.new_version else (chg.new_driver or "-"))
+            )
+            cls_de = get_class_display_name_de(chg.class_name, default="Sonstige")
+            tip = format_tooltip([
+                f"{chg.device_name} ({cls_de})",
+                f"Änderung: {lbl_type}",
+                f"Vorher: {old_txt}",
+                f"Aktuell: {new_txt}",
+                f"Quelle: {chg.origin}",
+                f"Instanz: {chg.instance_id}",
+            ])
+
+            it_t = QTableWidgetItem(lbl_type)
+            it_t.setForeground(QColor(col_hex))
+            f_b = it_t.font()
+            f_b.setBold(True)
+            it_t.setFont(f_b)
+            it_t.setToolTip(tip)
+
+            it_d = QTableWidgetItem(chg.device_name)
+            it_d.setToolTip(tip)
+            it_o = QTableWidgetItem(old_txt)
+            it_o.setToolTip(tip)
+            it_n = QTableWidgetItem(new_txt)
+            it_n.setToolTip(tip)
+            it_src = QTableWidgetItem(chg.origin)
+            it_src.setForeground(QColor(pal["cyan"] if chg.origin == "Treibwerk" else pal["warn"]))
+            it_src.setToolTip(tip)
+            it_cls = QTableWidgetItem(cls_de)
+            it_cls.setToolTip(tip)
+
+            self.tbl_history.setItem(r, 0, it_t)
+            self.tbl_history.setItem(r, 1, it_d)
+            self.tbl_history.setItem(r, 2, it_o)
+            self.tbl_history.setItem(r, 3, it_n)
+            self.tbl_history.setItem(r, 4, it_src)
+            self.tbl_history.setItem(r, 5, it_cls)
 
     def set_audit_events(self, events: list[AuditEvent]) -> None:
         self._all_audit_events = list(events)
         self._render_audit_table()
+        self._render_history_table()
+
+    def _build_history_tab(self) -> QWidget:
+        t3 = QWidget()
+        t3_lay = QVBoxLayout(t3)
+        t3_lay.setContentsMargins(12, 12, 12, 12)
+        t3_lay.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        lbl_h = QLabel("Treiber-Verlauf (Snapshot-Vergleich)")
+        lbl_h.setProperty("role", "section")
+        hdr.addWidget(lbl_h)
+        hdr.addStretch(1)
+
+        hdr.addWidget(QLabel("Filter:"))
+        self.cmb_history_filter = QComboBox()
+        self.cmb_history_filter.setMinimumWidth(190)
+        self.cmb_history_filter.addItem("Alle Änderungen", "ALL")
+        self.cmb_history_filter.addItem("Nur Treiberwechsel", "SWAPS")
+        self.cmb_history_filter.addItem("Nur Extern / Windows Update", "EXTERNAL")
+        self.cmb_history_filter.currentIndexChanged.connect(self._render_history_table)
+        hdr.addWidget(self.cmb_history_filter)
+
+        self.btn_save_snapshot = QPushButton("Snapshot speichern")
+        self.btn_save_snapshot.setToolTip("Speichert den aktuellen Geräte- & Treiberstand als Vergleichspunkt")
+        self.btn_save_snapshot.setEnabled(False)
+        self.btn_save_snapshot.clicked.connect(self.request_save_snapshot.emit)
+        hdr.addWidget(self.btn_save_snapshot)
+        t3_lay.addLayout(hdr)
+
+        info_box = QFrame()
+        info_box.setObjectName("BannerInfo")
+        ib_lay = QHBoxLayout(info_box)
+        ib_lay.setContentsMargins(12, 8, 12, 8)
+        self.lbl_history_summary = QLabel(
+            "Noch keine zwei Systemscans vorhanden — ab dem zweiten Scan zeigt Treibwerk automatisch, "
+            "welche Treiber durch Treibwerk oder Windows Update verändert wurden."
+        )
+        self.lbl_history_summary.setProperty("role", "muted")
+        self.lbl_history_summary.setWordWrap(True)
+        ib_lay.addWidget(self.lbl_history_summary, 1)
+        t3_lay.addWidget(info_box)
+
+        self.tbl_history = QTableWidget(0, 6)
+        self.tbl_history.setHorizontalHeaderLabels(
+            ["Änderung", "Gerät", "Vorher", "Aktuell", "Quelle", "Kategorie"]
+        )
+        self.tbl_history.verticalHeader().setVisible(False)
+        self.tbl_history.setAlternatingRowColors(True)
+        self.tbl_history.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_history.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_history.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.tbl_history.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tbl_history.setWordWrap(False)
+        hhdr = self.tbl_history.horizontalHeader()
+        hhdr.setMinimumSectionSize(60)
+        hhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_history.setColumnWidth(0, 104)
+        hhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.tbl_history.setColumnWidth(2, 130)
+        hhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.tbl_history.setColumnWidth(3, 130)
+        hhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_history.setColumnWidth(4, 156)
+        hhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self.tbl_history.setColumnWidth(5, 112)
+        t3_lay.addWidget(self.tbl_history, 1)
+        return t3
+
+    def set_snapshot_diff(
+        self,
+        diff: Optional[SnapshotDiffResult],
+        *,
+        snapshot_count: int = 0,
+        can_save_snapshot: bool = False,
+    ) -> None:
+        self._snapshot_diff = diff
+        self.btn_save_snapshot.setEnabled(bool(can_save_snapshot))
+        if diff is None or not diff.has_previous_snapshot:
+            if snapshot_count == 1:
+                self.lbl_history_summary.setText(
+                    f"Erster Basis-Snapshot gespeichert ({_format_timestamp_de(diff.current_timestamp) if diff else '-'}) — "
+                    "beim nächsten Systemscan werden Änderungen durch Windows Update oder Treibwerk hier aufgelistet."
+                )
+            else:
+                self.lbl_history_summary.setText(
+                    "Noch keine System-Snapshots vorhanden — führen Sie einen Systemscan durch, um den Treiber-Verlauf zu starten."
+                )
+        else:
+            prev_de = _format_timestamp_de(diff.previous_timestamp)
+            curr_de = _format_timestamp_de(diff.current_timestamp)
+            if not diff.changes:
+                self.lbl_history_summary.setText(
+                    f"Keine Treiberänderungen seit dem letzten Snapshot ({prev_de} → {curr_de})."
+                )
+            else:
+                self.lbl_history_summary.setText(
+                    f"Vergleich {prev_de} → {curr_de}: {len(diff.changes)} Änderung(en) erkannt "
+                    f"({diff.driver_swap_count} Treiberwechsel, {diff.external_change_count} extern / Windows Update)."
+                )
+        self._render_history_table()
+
+    def _render_history_table(self) -> None:
+        diff = self._snapshot_diff
+        if diff is None or not diff.has_previous_snapshot:
+            self._visible_history = []
+            self.tbl_history.setRowCount(0)
+            return
+
+        flt = str(self.cmb_history_filter.currentData() or "ALL")
+        rows: list[DriverChangeEntry] = []
+        for c in diff.changes:
+            if flt == "SWAPS" and c.change_type not in ("UPDATED", "DOWNGRADED", "CHANGED"):
+                continue
+            if flt == "EXTERNAL" and c.origin == "Treibwerk":
+                continue
+            rows.append(c)
+
+        self._visible_history = rows
+        self.tbl_history.setRowCount(len(rows))
+        pal = get_palette(self._theme_mode)
+        type_meta = {
+            "UPDATED": ("Aktualisiert", pal["ok"]),
+            "DOWNGRADED": ("Downgrade", pal["warn"]),
+            "CHANGED": ("Gewechselt", pal["cyan"]),
+            "ADDED": ("Neu erkannt", pal["accent"]),
+            "REMOVED": ("Entfernt", pal["danger"]),
+        }
+        for r, chg in enumerate(rows):
+            lbl_type, col_hex = type_meta.get(chg.change_type, (chg.change_type, pal["text_sec"]))
+            old_txt = (
+                f"{chg.old_driver} · v{chg.old_version}"
+                if (chg.old_driver and chg.old_version)
+                else (f"v{chg.old_version}" if chg.old_version else (chg.old_driver or "-"))
+            )
+            new_txt = (
+                f"{chg.new_driver} · v{chg.new_version}"
+                if (chg.new_driver and chg.new_version)
+                else (f"v{chg.new_version}" if chg.new_version else (chg.new_driver or "-"))
+            )
+            cls_de = get_class_display_name_de(chg.class_name, default="Sonstige")
+            tip = format_tooltip([
+                f"{chg.device_name} ({cls_de})",
+                f"Änderung: {lbl_type}",
+                f"Vorher: {old_txt}",
+                f"Aktuell: {new_txt}",
+                f"Quelle: {chg.origin}",
+                f"Instanz: {chg.instance_id}",
+            ])
+
+            it_t = QTableWidgetItem(lbl_type)
+            it_t.setForeground(QColor(col_hex))
+            f_b = it_t.font()
+            f_b.setBold(True)
+            it_t.setFont(f_b)
+            it_t.setToolTip(tip)
+
+            it_d = QTableWidgetItem(chg.device_name)
+            it_d.setToolTip(tip)
+            it_o = QTableWidgetItem(old_txt)
+            it_o.setToolTip(tip)
+            it_n = QTableWidgetItem(new_txt)
+            it_n.setToolTip(tip)
+            it_src = QTableWidgetItem(chg.origin)
+            it_src.setForeground(QColor(pal["cyan"] if chg.origin == "Treibwerk" else pal["warn"]))
+            it_src.setToolTip(tip)
+            it_cls = QTableWidgetItem(cls_de)
+            it_cls.setToolTip(tip)
+
+            self.tbl_history.setItem(r, 0, it_t)
+            self.tbl_history.setItem(r, 1, it_d)
+            self.tbl_history.setItem(r, 2, it_o)
+            self.tbl_history.setItem(r, 3, it_n)
+            self.tbl_history.setItem(r, 4, it_src)
+            self.tbl_history.setItem(r, 5, it_cls)
 
     def _render_audit_table(self) -> None:
         q = self.inp_audit_search.text().strip().lower()

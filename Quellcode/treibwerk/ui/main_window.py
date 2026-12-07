@@ -48,6 +48,12 @@ from treibwerk.core.backup_vault import (
     rollback_to_backup,
     verify_backup_integrity,
 )
+from treibwerk.core.driver_history import (
+    SnapshotDiffResult,
+    build_snapshot_payload,
+    load_latest_snapshot_diff,
+    record_scan_snapshot_and_diff,
+)
 from treibwerk.core.game_components import (
     GameComponentInfo,
     detect_game_components,
@@ -88,6 +94,7 @@ from treibwerk.models import (
     BackupEntry,
     CleanupAssessment,
     CleanupSafetyState,
+    DeviceInfo,
     PreFlightReport,
     QueuedDriverDownload,
     RollbackResult,
@@ -137,8 +144,10 @@ class MainWindow(QMainWindow):
         self.queued_downloads: list[QueuedDriverDownload] = []
         self.assessments: list[CleanupAssessment] = []
         self.last_preflight: Optional[PreFlightReport] = None
+        self._last_snapshot_diff: Optional[SnapshotDiffResult] = None
         self._workers: list[BackgroundWorker] = []
         self._scan_cancelled: bool = False
+        self._scan_busy: bool = False
         self._scan_token: int = 0
         self._transfer_busy: bool = False
         self._cleanup_busy: bool = False
@@ -332,6 +341,7 @@ class MainWindow(QMainWindow):
         self.updates_view.request_open_sysinfo.connect(self._open_sysinfo_page)
         self.updates_view.request_open_cleaner.connect(self.open_cleaner_page)
         self.updates_view.request_system_reboot.connect(self._prompt_system_reboot)
+        self.updates_view.request_backup_device.connect(self._on_request_backup_device)
         self.updates_view.navigate_to.connect(self._go_to_page)
 
         # 1: Sichere Bereinigung
@@ -361,6 +371,7 @@ class MainWindow(QMainWindow):
         self.backup_view.request_verify_backup.connect(self._on_request_verify_backup)
         self.backup_view.request_delete_backup.connect(self._on_request_delete_backup)
         self.backup_view.request_manual_backup.connect(self._on_request_manual_backup)
+        self.backup_view.request_save_snapshot.connect(self._on_request_save_snapshot)
 
     def set_nav_badge(self, idx: int, text: str = "", alert: bool = False) -> None:
         if 0 <= idx < len(self._nav_tiles):
@@ -414,6 +425,8 @@ class MainWindow(QMainWindow):
             self.app_settings = load_app_settings(self.audit_db)
             self._apply_app_settings(self.app_settings)
             self._refresh_tools_state()
+        self.tools_view.refresh_wu_policy_badge()
+        self._refresh_vault_and_audit()
 
     def _apply_app_settings(self, cfg: dict) -> None:
         set_custom_staging_dir(str(cfg.get("download_dir", "")))
@@ -628,6 +641,13 @@ class MainWindow(QMainWindow):
         all_events = self.audit_db.get_audit_events(limit=250, category="ALLE")
         last_ts = all_events[0].timestamp if all_events else ""
         self.backup_view.update_overview(all_backups, len(all_events), last_ts)
+        if self._last_snapshot_diff is None:
+            self._last_snapshot_diff = load_latest_snapshot_diff(self.audit_db)
+        self.backup_view.set_snapshot_diff(
+            self._last_snapshot_diff,
+            snapshot_count=len(self.audit_db.get_driver_snapshots()),
+            can_save_snapshot=self.inventory is not None,
+        )
         self._update_cockpit_and_nav_badges(len(all_backups), len(all_events))
         self._refresh_audit_log(self.backup_view.selected_audit_category())
 
@@ -836,6 +856,7 @@ class MainWindow(QMainWindow):
 
     def _cancel_active_scan(self) -> None:
         self._scan_cancelled = True
+        self._scan_busy = False
         self._scan_token += 1
         self.updates_view.set_busy(False, "Scan durch Benutzer angehalten.", mode="scan")
         self.lbl_status_msg.setText("Scan angehalten.")
@@ -847,6 +868,7 @@ class MainWindow(QMainWindow):
         if self._transfer_busy:
             return
         self._scan_cancelled = False
+        self._scan_busy = True
         self._scan_token += 1
         my_token = self._scan_token
         self.updates_view.set_busy(True, "Initialisiere Hardware- & Treiberscan...", mode="scan")
@@ -959,7 +981,10 @@ class MainWindow(QMainWindow):
             return inv, health, assessments, deduped
 
         def _done(res):
-            if res is None or my_token != self._scan_token:
+            if my_token != self._scan_token:
+                return
+            self._scan_busy = False
+            if res is None:
                 return
             inv, health, assessments, found = res
             self.inventory = inv
@@ -988,6 +1013,11 @@ class MainWindow(QMainWindow):
                 + (" + MS WHQL-Katalog & Windows Update" if include_other_wua else ""),
                 "SUCCESS",
             )
+            self._last_snapshot_diff = record_scan_snapshot_and_diff(
+                self.audit_db,
+                inv.connected_devices,
+                scanned_at=inv.scanned_at,
+            )
             self._refresh_vault_and_audit()
             self.lbl_status_msg.setText(
                 f"Scan fertig: {len(inv.connected_devices)} Geräte · {len(found)} WHQL-Update(s) · Score {health.health_score}/100."
@@ -996,6 +1026,7 @@ class MainWindow(QMainWindow):
         def _err(err: str) -> None:
             if my_token != self._scan_token:
                 return
+            self._scan_busy = False
             self.updates_view.set_busy(False, "Scan fehlgeschlagen.", mode="scan")
             QMessageBox.critical(self, "Scan fehlgeschlagen", self._first_error_line(err))
 
@@ -1729,6 +1760,7 @@ class MainWindow(QMainWindow):
             create_restore_point=create_rp,
             audit_db=self.audit_db,
             pass_progress=True,
+            on_progress=lambda msg: self.backup_view.set_busy(True, msg),
             status_start="Führe Treiber-Rollback aus...",
             on_err=_err,
         )
@@ -1807,8 +1839,37 @@ class MainWindow(QMainWindow):
         dlg = ManualDriverBackupDialog(inv.connected_devices, parent=self)
         if not dlg.exec() or dlg.selected_device is None:
             return
-        dev = dlg.selected_device
+        self._start_backup_for_device(dlg.selected_device)
 
+    def _on_request_backup_device(self, dev: DeviceInfo) -> None:
+        if self._transfer_busy or self._scan_busy:
+            QMessageBox.information(
+                self,
+                "Vorgang aktiv",
+                "Bitte warten Sie, bis der laufende Scan oder Transfer abgeschlossen ist.",
+            )
+            return
+        if dev.is_inbox or not (dev.driver_name or "").lower().startswith("oem"):
+            QMessageBox.information(
+                self,
+                "Sicherung nicht nötig",
+                "Nur installierte OEM-Treiber (oemXX.inf) können direkt gesichert werden.",
+            )
+            return
+        self._start_backup_for_device(dev)
+
+    def _on_request_save_snapshot(self) -> None:
+        if self.inventory is None:
+            QMessageBox.information(self, "Scan erforderlich", "Bitte zuerst einen Systemscan durchführen.")
+            return
+        self.audit_db.save_driver_snapshot(
+            build_snapshot_payload(self.inventory.connected_devices),
+        )
+        self._last_snapshot_diff = load_latest_snapshot_diff(self.audit_db)
+        self._refresh_vault_and_audit()
+        self.lbl_status_msg.setText("Treiber-Snapshot gespeichert.")
+
+    def _start_backup_for_device(self, dev: DeviceInfo) -> None:
         self._transfer_busy = True
         self.backup_view.set_busy(True, f"Sichere {dev.description} ({dev.driver_name})...")
 

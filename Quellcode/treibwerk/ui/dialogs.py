@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+import os
 from pathlib import Path
 import subprocess
 from typing import Optional
 
-from PyQt6.QtCore import QEvent, QObject, QSize, Qt
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import (
     QApplication,
@@ -32,6 +34,7 @@ from treibwerk.config import CLEANUP_CONFIRMATION_WORD, get_class_display_name_d
 from treibwerk.core.amd_adrenalin import AmdAdrenalinOptions
 from treibwerk.core.nvidia_cleanstall import NvidiaCleanstallOptions
 from treibwerk.core.portable_guard import PortableFolderStatus, assess_portable_folder
+from treibwerk.core.scanner import get_driverstore_inf_location
 from treibwerk.models import BackupEntry, CleanupAssessment, DeviceInfo, UpdateCandidate, format_bytes_de, format_date_de
 from treibwerk.ui.theme import (
     ElidedLabel,
@@ -1248,6 +1251,8 @@ class PortableFolderDialog(QDialog):
 class UpToDateDevicesDialog(QDialog):
     """Eigenständiges, frei skalier- & maximierbares Pop-Out-Fenster für alle aktuellen Gerätetreiber."""
 
+    request_backup_device = pyqtSignal(object)  # DeviceInfo
+
     def __init__(
         self,
         devices: list[DeviceInfo],
@@ -1266,7 +1271,7 @@ class UpToDateDevicesDialog(QDialog):
             | Qt.WindowType.WindowMaximizeButtonHint
         )
         self.resize(1060, 660)
-        self.setMinimumSize(780, 500)
+        self.setMinimumSize(820, 500)
         _apply_dialog_titlebar(self, parent)
 
         root = QVBoxLayout(self)
@@ -1393,6 +1398,18 @@ class UpToDateDevicesDialog(QDialog):
         self.lbl_count.setProperty("role", "chip")
         foot.addWidget(self.lbl_count)
         foot.addStretch()
+
+        self.btn_open_store = QPushButton("DriverStore-Ordner")
+        self.btn_open_store.setProperty("variant", "ghost")
+        self.btn_open_store.setEnabled(False)
+        self.btn_open_store.clicked.connect(self._open_selected_driverstore)
+        foot.addWidget(self.btn_open_store)
+
+        self.btn_backup_selected = QPushButton("Treiber sichern")
+        self.btn_backup_selected.setProperty("variant", "ghost")
+        self.btn_backup_selected.setEnabled(False)
+        self.btn_backup_selected.clicked.connect(self._emit_backup_selected)
+        foot.addWidget(self.btn_backup_selected)
 
         self.btn_copy_selected = QPushButton("Eintrag kopieren")
         self.btn_copy_selected.setProperty("variant", "ghost")
@@ -1537,14 +1554,39 @@ class UpToDateDevicesDialog(QDialog):
         dev = it.data(Qt.ItemDataRole.UserRole)
         return dev if isinstance(dev, DeviceInfo) else None
 
+    @staticmethod
+    def _resolve_device_store_dir(dev: DeviceInfo) -> Optional[Path]:
+        cand_inf = (dev.store_inf_path or "").strip()
+        if not cand_inf and dev.driver_name:
+            cand_inf = get_driverstore_inf_location(dev.driver_name)
+        if not cand_inf:
+            return None
+        p = Path(cand_inf)
+        parent = p.parent
+        return parent if parent.is_dir() else None
+
     def _update_selected_detail(self) -> None:
         dev = self._selected_device()
         if dev is None:
             self.btn_copy_selected.setEnabled(False)
+            self.btn_backup_selected.setEnabled(False)
+            self.btn_open_store.setEnabled(False)
             self.lbl_detail.setText("Zeile anklicken für Treiberdatei- & Geräteinstanz-Details.")
             self.lbl_detail.setToolTip("")
             return
         self.btn_copy_selected.setEnabled(True)
+        can_bkp = (not dev.is_inbox) and (dev.driver_name or "").lower().startswith("oem")
+        self.btn_backup_selected.setEnabled(can_bkp)
+        self.btn_backup_selected.setToolTip(
+            "Sichert dieses aktive OEM-Treiberpaket SHA-256-verifiziert im Sicherungs-Tresor"
+            if can_bkp
+            else "Nur OEM-Treiber (oemXX.inf) können direkt gesichert werden (Windows-Inbox-Treiber ist im System enthalten)."
+        )
+        store_dir = self._resolve_device_store_dir(dev)
+        self.btn_open_store.setEnabled(store_dir is not None)
+        self.btn_open_store.setToolTip(
+            str(store_dir) if store_dir is not None else "Kein lokaler DriverStore-Ordner gefunden."
+        )
         drv = dev.driver_name or "-"
         if dev.original_inf_name and dev.original_inf_name.lower() != drv.lower():
             drv = f"{drv} ({dev.original_inf_name})"
@@ -1553,6 +1595,24 @@ class UpToDateDevicesDialog(QDialog):
         txt = f"{kind}  ·  Treiber: {drv}{hint_part}  ·  Instanz: {dev.instance_id or '-'}"
         self.lbl_detail.setText(txt)
         self.lbl_detail.setToolTip(format_tooltip(txt))
+
+    def _open_selected_driverstore(self) -> None:
+        dev = self._selected_device()
+        if dev is None:
+            return
+        store_dir = self._resolve_device_store_dir(dev)
+        if store_dir is None:
+            QMessageBox.information(self, "DriverStore-Ordner", "Für diesen Treiber wurde kein lokaler Ordner gefunden.")
+            return
+        try:
+            os.startfile(str(store_dir))
+        except OSError as exc:
+            QMessageBox.warning(self, "Ordner öffnen fehlgeschlagen", f"DriverStore-Ordner konnte nicht geöffnet werden:\n{exc}")
+
+    def _emit_backup_selected(self) -> None:
+        dev = self._selected_device()
+        if dev is not None:
+            self.request_backup_device.emit(dev)
 
     def _copy_selected_device(self) -> None:
         dev = self._selected_device()
@@ -1734,9 +1794,29 @@ class RollbackConfirmDialog(QDialog):
         self.broken_oem_infs = list(broken_oem_infs)
         self.setWindowTitle("Auf vorherigen Treiber zurücksetzen")
         self.setWindowIcon(create_app_icon(64))
-        self.resize(700, 490)
-        self.setMinimumSize(640, 440)
+        self.resize(710, 545)
+        self.setMinimumSize(650, 485)
         _apply_dialog_titlebar(self, parent)
+
+        if entry.backup_type == "INBOX_FALLBACK":
+            already_active = (
+                (not broken_oem_infs)
+                and bool(active_driver_now)
+                and not active_driver_now.strip().lower().startswith("oem")
+            )
+        else:
+            same_ver = bool(
+                entry.driver_version
+                and active_version_now
+                and entry.driver_version.strip().lower() == active_version_now.strip().lower()
+            )
+            same_oem = bool(
+                entry.published_inf
+                and active_driver_now
+                and entry.published_inf.strip().lower() == active_driver_now.strip().lower()
+            )
+            already_active = same_ver or (same_oem and not active_version_now)
+        self.is_previous_already_active: bool = already_active
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
@@ -1767,6 +1847,23 @@ class RollbackConfirmDialog(QDialog):
         b_lay.addWidget(lbl_b_desc)
         root.addWidget(banner)
 
+        if already_active:
+            active_banner = QFrame()
+            active_banner.setObjectName("BannerInfo")
+            ab_lay = QVBoxLayout(active_banner)
+            ab_lay.setContentsMargins(14, 8, 14, 8)
+            note_txt = (
+                f"Hinweis: Die gesicherte Vorgängerversion ist bereits aktiv. Das neuere Paket ({', '.join(broken_oem_infs)}) "
+                "wird dennoch sauber entfernt und die Vorversion neu bestätigt."
+                if broken_oem_infs
+                else "Hinweis: Die gesicherte Vorgängerversion ist auf diesem Gerät bereits aktiv. "
+                "Ein erneutes Zurücksetzen installiert das Paket bei Bedarf sauber neu."
+            )
+            self.lbl_already_active_note = QLabel(note_txt)
+            self.lbl_already_active_note.setWordWrap(True)
+            ab_lay.addWidget(self.lbl_already_active_note)
+            root.addWidget(active_banner)
+
         info_card = QFrame()
         info_card.setObjectName("Card")
         i_lay = QVBoxLayout(info_card)
@@ -1792,12 +1889,24 @@ class RollbackConfirmDialog(QDialog):
         else:
             status_txt = "Sicherungsordner nicht gefunden"
 
-        for cap, val in (
+        info_rows: list[tuple[str, str]] = [
             ("Gerät:", dev_txt),
             ("Aktueller / kaputter Treiber (wird deinstalliert):", broken_list_txt),
             ("Vorheriger Treiber (wird wiederhergestellt):", prev_txt),
             ("Sicherungsstatus:", status_txt),
-        ):
+        ]
+        if entry.restored_at:
+            restored_fmt = entry.restored_at
+            for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+                try:
+                    dt = datetime.strptime(entry.restored_at[:19], fmt)
+                    restored_fmt = dt.strftime("%d.%m.%Y") if fmt == "%Y-%m-%d" else dt.strftime("%d.%m.%Y, %H:%M")
+                    break
+                except ValueError:
+                    continue
+            info_rows.append(("Zuletzt zurückgesetzt:", restored_fmt))
+
+        for cap, val in info_rows:
             row = QHBoxLayout()
             row.setSpacing(8)
             lbl_k = QLabel(cap)

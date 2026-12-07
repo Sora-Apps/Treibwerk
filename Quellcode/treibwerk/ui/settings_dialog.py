@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import Any, Optional
 
 from PyQt6.QtCore import Qt, QUrl
@@ -30,7 +31,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from treibwerk.config import APP_VERSION, GITHUB_RELEASES_PAGE_URL, GITHUB_REPO, get_data_root
+from treibwerk.config import APP_VERSION, GITHUB_RELEASES_PAGE_URL, GITHUB_REPO, get_data_root, get_staging_dir
 from treibwerk.core.app_updater import (
     AppReleaseInfo,
     DownloadedAppUpdate,
@@ -44,6 +45,8 @@ from treibwerk.core.app_updater import (
     runtime_mode_label_de,
     update_kind_label_de,
 )
+from treibwerk.core.safe_installer import clear_staging_cache, get_staging_cache_stats
+from treibwerk.core.wu_driver_policy import get_wu_driver_block_status, set_wu_driver_block_status
 from treibwerk.models import TransferProgress, format_bytes_de, format_date_de, format_eta_de, format_speed_de
 from treibwerk.ui.theme import apply_windows_titlebar_theme, create_app_icon, get_palette
 from treibwerk.ui.workers import BackgroundWorker
@@ -62,7 +65,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "create_restore_point": True,
     "auto_backup_before_install": True,
     "auto_install_after_download": True,
-    "auto_delete_packages": False,
+    "auto_delete_packages": True,
 }
 
 
@@ -108,8 +111,8 @@ class SettingsDialog(QDialog):
 
         self.setWindowTitle("Einstellungen")
         self.setWindowIcon(create_app_icon(64))
-        self.resize(760, 535)
-        self.setMinimumSize(680, 485)
+        self.resize(780, 580)
+        self.setMinimumSize(700, 535)
         self._theme_mode = str(self._settings.get("theme_mode", "dark"))
         self._pending_unignore_keys: set[str] = set()
         self._pending_clear_all: bool = False
@@ -118,6 +121,7 @@ class SettingsDialog(QDialog):
         self._update_worker: Optional[BackgroundWorker] = None
         self._update_cancel_flag: list[bool] = [False]
         self._runtime_mode, self._app_dir, self._is_frozen = detect_runtime_mode()
+        self._initial_wu_block: bool = get_wu_driver_block_status()
         apply_windows_titlebar_theme(self, self._theme_mode)
 
         root = QVBoxLayout(self)
@@ -204,6 +208,8 @@ class SettingsDialog(QDialog):
         self.cat_list.setCurrentRow(0)
 
         self._apply_to_controls(self._settings)
+        self.chk_block_wu_drivers.setChecked(self._initial_wu_block)
+        self._refresh_cache_stats()
         self._refresh_ignored_table()
 
     def showEvent(self, event) -> None:
@@ -266,6 +272,16 @@ class SettingsDialog(QDialog):
         dl_row.addWidget(btn_dl)
         lay.addLayout(dl_row)
 
+        cache_row = QHBoxLayout()
+        self.lbl_cache_size = QLabel("Download-Cache: Leer")
+        self.lbl_cache_size.setProperty("role", "muted")
+        cache_row.addWidget(self.lbl_cache_size, 1)
+        self.btn_clear_cache = QPushButton("Cache leeren")
+        self.btn_clear_cache.setToolTip("Entfernt zwischengespeicherte/entpackte Treiberpakete aus dem Download-Ordner")
+        self.btn_clear_cache.clicked.connect(self._clear_staging_cache_clicked)
+        cache_row.addWidget(self.btn_clear_cache)
+        lay.addLayout(cache_row)
+
         lay.addWidget(QLabel("Sicherungsordner (Treiberrücksicherungen):"))
         bk_row = QHBoxLayout()
         self.inp_bk_dir = QLineEdit()
@@ -282,7 +298,14 @@ class SettingsDialog(QDialog):
         self.chk_del_pkg = QCheckBox(
             "Heruntergeladene Pakete nach erfolgreicher Installation automatisch löschen"
         )
-        for c in (self.chk_rp_dlg, self.chk_auto_bk, self.chk_auto_inst, self.chk_del_pkg):
+        self.chk_block_wu_drivers = QCheckBox(
+            "Windows Update daran hindern, Treiber automatisch zu überschreiben"
+        )
+        self.chk_block_wu_drivers.setToolTip(
+            "Setzt die offizielle Windows-Richtlinie ExcludeWUDriversInQualityUpdate, "
+            "damit Windows Update zurückgesetzte oder manuell gewählte Treiber nicht stillschweigend ersetzt."
+        )
+        for c in (self.chk_rp_dlg, self.chk_auto_bk, self.chk_auto_inst, self.chk_del_pkg, self.chk_block_wu_drivers):
             lay.addWidget(c)
         lay.addStretch()
         return w
@@ -608,6 +631,50 @@ class SettingsDialog(QDialog):
         folder = QFileDialog.getExistingDirectory(self, "Ordner auswählen")
         if folder:
             target.setText(folder)
+            if target is self.inp_dl_dir:
+                self._refresh_cache_stats()
+
+    def _resolve_current_staging_dir(self) -> Path:
+        txt = self.inp_dl_dir.text().strip()
+        return Path(txt) if txt else get_staging_dir()
+
+    def _refresh_cache_stats(self) -> None:
+        cnt, total_b = get_staging_cache_stats(self._resolve_current_staging_dir())
+        if cnt <= 0:
+            self.lbl_cache_size.setText("Download-Cache: Leer")
+            self.btn_clear_cache.setEnabled(False)
+        else:
+            word = "Eintrag" if cnt == 1 else "Einträge"
+            self.lbl_cache_size.setText(f"Download-Cache: {cnt} {word} · {format_bytes_de(total_b)}")
+            self.btn_clear_cache.setEnabled(True)
+
+    def _clear_staging_cache_clicked(self) -> None:
+        parent_win = self.parent()
+        if parent_win is not None and getattr(parent_win, "_transfer_busy", False):
+            QMessageBox.warning(
+                self,
+                "Download aktiv",
+                "Bitte warten Sie, bis der laufende Download oder die Installation abgeschlossen ist.",
+            )
+            return
+        removed, freed_b, errors = clear_staging_cache(
+            self._resolve_current_staging_dir(),
+            audit_db=self.audit_db,
+        )
+        self._refresh_cache_stats()
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Cache teilweise geleert",
+                f"{removed} Eintrag/Einträge entfernt ({format_bytes_de(freed_b)}).\n"
+                "Einige Dateien konnten nicht gelöscht werden:\n" + "\n".join(errors[:5]),
+            )
+        elif removed > 0:
+            QMessageBox.information(
+                self,
+                "Download-Cache geleert",
+                f"{removed} zwischengespeicherte(r) Eintrag/Einträge entfernt ({format_bytes_de(freed_b)} freigegeben).",
+            )
 
     def _refresh_ignored_table(self) -> None:
         if self._pending_clear_all:
@@ -688,8 +755,6 @@ class SettingsDialog(QDialog):
 
     def _on_accept(self) -> None:
         cfg = self.collect_settings()
-        from pathlib import Path
-        from PyQt6.QtWidgets import QMessageBox
 
         for label, p_str in (
             ("Download-Ordner", cfg["download_dir"]),
@@ -706,6 +771,16 @@ class SettingsDialog(QDialog):
                     f"Der angegebene {label} konnte nicht erstellt oder geöffnet werden:\n{p_str}\n\nFehler: {exc}",
                 )
                 return
+
+        want_wu_block = self.chk_block_wu_drivers.isChecked()
+        if want_wu_block != self._initial_wu_block:
+            ok_pol, msg_pol = set_wu_driver_block_status(want_wu_block, audit_db=self.audit_db)
+            if not ok_pol:
+                self.chk_block_wu_drivers.setChecked(self._initial_wu_block)
+                QMessageBox.warning(self, "Windows-Update-Richtlinie", msg_pol)
+            else:
+                self._initial_wu_block = want_wu_block
+
         self._settings = cfg
         if self._pending_clear_all:
             self.audit_db.clear_ignored_updates()

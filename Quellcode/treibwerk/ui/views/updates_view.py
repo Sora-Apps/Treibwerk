@@ -298,6 +298,7 @@ class UpdatesView(QWidget):
     request_open_sysinfo = pyqtSignal()
     request_open_cleaner = pyqtSignal()
     request_system_reboot = pyqtSignal()
+    request_backup_device = pyqtSignal(object)  # DeviceInfo
     navigate_to = pyqtSignal(int)
     returned_to_start = pyqtSignal()
 
@@ -930,6 +931,7 @@ class UpdatesView(QWidget):
     def open_uptodate_popout(self) -> UpToDateDevicesDialog:
         if self._uptodate_dialog is None:
             self._uptodate_dialog = UpToDateDevicesDialog(self._uptodate_devices, parent=self.window())
+            self._uptodate_dialog.request_backup_device.connect(self.request_backup_device.emit)
         else:
             self._uptodate_dialog.set_devices(self._uptodate_devices)
         if self._uptodate_dialog.isMinimized():

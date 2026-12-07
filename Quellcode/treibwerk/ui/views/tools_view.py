@@ -28,6 +28,7 @@ from treibwerk.config import CM_PROBLEM_CODES_DE, get_class_display_name_de
 from treibwerk.core.hardware_id_resolver import format_device_with_hardware_hint
 from treibwerk.core.game_components import GameComponentInfo
 from treibwerk.core.scanner import SystemInventory
+from treibwerk.core.wu_driver_policy import get_wu_driver_block_status
 from treibwerk.models import CleanupAssessment, DeviceInfo, SystemHealthReport, format_bytes_de
 from treibwerk.ui.theme import StatCard, create_category_pixmap, create_tool_tile_pixmap, detect_icon_vendor, format_tooltip, get_palette
 
@@ -139,6 +140,7 @@ class ToolsView(QWidget):
         self.tbl_ignored.setVisible(False)
 
         self.tools_stack.setCurrentIndex(0)
+        self.refresh_wu_policy_badge()
 
     def _make_section_label(self, text: str) -> QWidget:
         w = QWidget()
@@ -528,6 +530,7 @@ class ToolsView(QWidget):
         self.badge_si_testsign = _make_sec_row("Test-Signatur")
         self.badge_si_problems = _make_sec_row("Gerätefehler")
         self.badge_si_restore = _make_sec_row("Systemschutz")
+        self.badge_si_wu_drv = _make_sec_row("WU-Treiber-Schutz")
         sec_lay.addStretch(1)
         cols_row.addWidget(sec_card, 2)
         lay.addLayout(cols_row)
@@ -639,6 +642,15 @@ class ToolsView(QWidget):
     def open_subpage(self, index: int) -> None:
         if 0 <= index < self.tools_stack.count():
             self.tools_stack.setCurrentIndex(index)
+
+    def refresh_wu_policy_badge(self) -> bool:
+        blocked = get_wu_driver_block_status()
+        self._set_badge(
+            self.badge_si_wu_drv,
+            "Aktiv" if blocked else "Aus (Standard)",
+            "whql" if blocked else "muted",
+        )
+        return blocked
 
     def set_theme_mode(self, mode: str) -> None:
         self._theme_mode = "light" if mode == "light" else "dark"
@@ -825,6 +837,8 @@ class ToolsView(QWidget):
         else:
             self._set_badge(self.badge_si_restore, "Unbekannt", "muted")
 
+        wu_drv_blocked = self.refresh_wu_policy_badge()
+
         # GPU-, Gaming- & Plattform-Badges aktualisieren
         if health.resizable_bar_enabled is True:
             rbar_txt, rbar_kind = "Aktiv", "whql"
@@ -868,6 +882,7 @@ class ToolsView(QWidget):
             f"Resizable BAR:    {rbar_txt}",
             f"GPU-Planung HAGS: {hags_txt}",
             f"WDDM-Treiber:     {wddm_txt}",
+            f"WU-Treiber-Schutz:{'Aktiv' if wu_drv_blocked else 'Aus (Standard)'}",
             f"Angeschl. Geräte: {len(inventory.connected_devices)} (Getrennt: {len(inventory.disconnected_devices)})",
             f"DriverStore OEM:  {len(inventory.oem_packages)} Pakete ({cleanable} bereinigbar / {reclaim_txt})",
         ])

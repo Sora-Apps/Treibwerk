@@ -2,6 +2,19 @@
 
 Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/lang/de/) dokumentiert.
 
+## [1.3.0] - 2026-12-07
+
+### Neu
+- **Windows-Update-Treiber-Schutz (`ExcludeWUDriversInQualityUpdate`):** Neuer Schalter unter *Einstellungen → Treiber & Sicherung*, um Windows Update daran zu hindern, zurückgesetzte oder manuell gewählte Treiber automatisch wieder zu überschreiben — inkl. Live-Status-Badge **WU-Treiber-Schutz** unter *Werkzeuge → Systeminformationen*.
+- **Treiber-Verlauf (Snapshot-Vergleich):** Neuer Reiter *Protokoll → Treiber-Verlauf* speichert beim Systemscan automatisch Geräte-Snapshots (bis zu 12) in SQLite und zeigt alle Treiberänderungen (Aktualisiert, Downgrade, Gewechselt, Neu, Entfernt) inkl. Herkunft (**Treibwerk** vs. **Extern / Windows Update**) und Filter.
+- **Direkt-Aktionen in „Aktuelle Gerätetreiber“:** Das Pop-Out-Fenster bietet für ausgewählte Geräte nun direkte Schaltflächen für **DriverStore-Ordner** (öffnet den lokalen `FileRepository`-Ordner) und **Treiber sichern** (SHA-256-verifizierte Sicherung für OEM-Treiber).
+- **Download-/Staging-Cache-Verwaltung:** Heruntergeladene und entpackte Treiberpakete werden nach erfolgreicher Installation standardmäßig automatisch bereinigt (`auto_delete_packages = True`); unter *Einstellungen → Treiber & Sicherung* zeigt eine Live-Anzeige die aktuelle Cache-Größe inkl. **Cache leeren**.
+
+### Behoben & Verbessert
+- **Absturz beim Treiber-Rollback behoben:** Fehlende Initialisierung von `_scan_busy` in `MainWindow` behoben, die beim Klick auf *Treiber zurücksetzen*, *Löschen* oder *Aktiven Treiber sichern...* zu einem sofortigen Absturz führte; zusätzlich zeigt der Sicherungs-Tresor nun Live-Fortschrittsmeldungen beim Rollback an.
+- **Sicherungs-Tresor & Rollback-Dialog verfeinert:** Spalte *Gerät* im Sicherungs-Tresor übersichtlich dimensioniert (kein Abschneiden mehr), Doppelklick startet direkt den Rollback-Dialog, Tooltips & Dialog zeigen das genaue Rücksetz-Datum und ein Hinweis-Banner informiert klar, wenn die gesicherte Vorgängerversion bereits aktiv ist.
+- **Stabilerer Fehlerfang in der Oberfläche:** Globaler PyQt6-Exception-Hook (`run.py`) verhindert stilles Beenden bei unerwarteten UI-Fehlern und zeigt stattdessen eine klare Fehlermeldung.
+
 ## [1.2.1] - 2026-12-07
 
 ### Behoben

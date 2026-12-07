@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import traceback
 from pathlib import Path
 
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
@@ -28,8 +30,41 @@ def _resolve_uninstall_target(argv: list[str]) -> Path:
     return Path(sys.executable).resolve()
 
 
+def _install_qt_excepthook() -> None:
+    """Verhindert stilles Beenden der Qt-App bei unerwarteten Fehlern in Signal-Slots."""
+    in_hook = False
+
+    def _hook(exc_type, exc_value, exc_tb) -> None:
+        nonlocal in_hook
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        if in_hook:
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        in_hook = True
+        try:
+            tb_txt = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            if sys.stderr is not None:
+                sys.stderr.write(tb_txt)
+            if (
+                QApplication.instance() is not None
+                and threading.current_thread() is threading.main_thread()
+            ):
+                QMessageBox.critical(
+                    None,
+                    f"{APP_NAME} — Unerwarteter Fehler",
+                    f"Ein unerwarteter Fehler ist aufgetreten:\n\n{exc_type.__name__}: {exc_value}",
+                )
+        finally:
+            in_hook = False
+
+    sys.excepthook = _hook
+
+
 def main() -> int:
     app = QApplication(sys.argv)
+    _install_qt_excepthook()
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setStyleSheet(DARK_STYLESHEET)
