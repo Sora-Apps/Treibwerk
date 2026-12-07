@@ -21,10 +21,10 @@ Lies zu Beginn jedes neuen Chats automatisch die Datei `PROJEKT.md` im Projekt-H
 
 ## 3. Aktueller Stand (07.12.2026)
 - **Implementiert & verifiziert (99/99 Tests OK ohne Warnings; `Treibwerk-Setup.exe` + `.sha256` für `v1.2.1` frisch gebaut):**
-  - **Patch-Release `v1.2.1` (`updates_view.py`, `update_engine.py`, `config.py`, `CHANGELOG.md`, `test_rollback_vault.py`, `test_v110_features_and_ui_audit.py`):**
+  - **Patch-Release `v1.2.1` (`updates_view.py`, `update_engine.py`, `config.py`, `CHANGELOG.md`, `test_rollback_vault.py`, `test_v110_features_and_ui_audit.py`, Commit `61bb3aa` auf `main`):**
     - **Transfer-Banner-Reset:** `UpdatesView.reset_transfer_banner()` setzt das abgeschlossene `100 %`-Transfer-Banner beim Start eines neuen Scans zurück und blendet es aus; `set_candidates()` überschreibt sichtbare Transfer-Meldungen nicht mehr mit Scan-Statuszeilen.
-    - **WUA-Filter für getrennte Geräte:** `search_wua_driver_updates()` ignoriert WUA-Angebote (`IsInstalled=0`), deren Hardware-ID nur zu abgezogenen/nicht angeschlossenen Geräten gehört, damit diese nach Installation nicht endlos erneut erscheinen (`Treibwerk-Setup.exe` SHA-256 `1e7b93edf2151409708c5910232080d97c2e729a21779f33bb17d99472fcaa34`).
-  - **Funktionsupdate `v1.2.0` (`models.py`, `audit_db.py`, `scanner.py`, `backup_vault.py`, `safe_installer.py`, `dialogs.py`, `backup_view.py`, `updates_view.py`, `main_window.py`, `config.py`, `CHANGELOG.md`, `README.md`, `test_rollback_vault.py`):**
+    - **WUA-Filter für getrennte Geräte & Release:** `search_wua_driver_updates()` ignoriert WUA-Angebote (`IsInstalled=0`), deren Hardware-ID nur zu abgezogenen/nicht angeschlossenen Geräten gehört, damit diese nach Installation nicht endlos erneut erscheinen (`Treibwerk-Setup.exe` SHA-256 `1e7b93edf2151409708c5910232080d97c2e729a21779f33bb17d99472fcaa34`); GitHub-Actions-Run `47914465251` grün verifiziert, Release `https://github.com/Sora-Apps/Treibwerk/releases/tag/v1.2.1` live.
+  - **Funktionsupdate `v1.2.0` (`models.py`, `audit_db.py`, `scanner.py`, `backup_vault.py`, `safe_installer.py`, `dialogs.py`, `backup_view.py`, `updates_view.py`, `main_window.py`, `config.py`, `CHANGELOG.md`, `README.md`, `test_rollback_vault.py`, Commit `dac796f` auf `main`):**
     - **Jederzeit-Treiber-Rollback:** `rollback_to_backup(...)` in `backup_vault.py` prüft zuerst die SHA-256-Integrität (Fail-Closed), stellt den vorherigen Treiber vorab im DriverStore bereit (`pnputil /add-driver`), deinstalliert erst dann fehlerhafte neue OEM-Treiber (`pnputil /delete-driver ... /uninstall /force`), installiert die Vorversion direkt (`/install` + `/scan-devices`, inkl. Peel-Off-Retry bei Code `259`) und verifiziert den Live-Gerätestatus (`query_device_active_driver`). Unterstützt auch ältere Backups sowie Windows-Inbox-Rückfallpunkte (`INBOX_FALLBACK`) und aktualisiert `EmergencyRollback.ps1` + `backup_manifest.json`.
     - **Treiber-Verknüpfung & SQLite-Migration:** Fehlender `scan_oem_driver_packages`-Import in `safe_installer.py` behoben; `BackupEntry` / `treibwerk_audit.db` abwärtskompatibel um `replaced_by_infs`, `replaced_by_version` & `replaced_by_title` erweitert (`ALTER TABLE`-Migration).
     - **Interaktiver Sicherungs-Tresor & CSV-Export:** `BackupView` zeigt *Vorheriger Treiber*, *Ersetzt durch* & *Status* mit Aktionen für **Treiber zurücksetzen** (`RollbackConfirmDialog` inkl. optionalem Gerät-Ignorieren), **SHA-256**, **Ordner**, **Löschen**, **Aktiven Treiber sichern...** (`ManualDriverBackupDialog`) und **CSV exportieren**; `Treibwerk-Setup.exe` (`221b5dfe8a651901decf6a25ca174a2825d19709843dcdf679ff4cd32219ae5f`) gebaut & verifiziert.
@@ -57,7 +57,7 @@ Lies zu Beginn jedes neuen Chats automatisch die Datei `PROJEKT.md` im Projekt-H
   - **Major (`+1.0.0`, z. B. `2.0.0`):** Nur bei großen Architektur-/Breaking-Umbrüchen.
   - Kein Beta-Kanal; `APP_VERSION` in `Quellcode\treibwerk\config.py` muss exakt zum Git-Tag `vX.Y.Z` passen (automatisch durch `.github/workflows/release.yml` erzwungen).
 - **Als Nächstes geplant:**
-  - Weitere Bugfixes/Verbesserungen nach SemVer (z. B. `v1.2.1` / `v1.3.0`) entwickeln und per Git-Tag automatisch releasen.
+  - Weitere Bugfixes/Verbesserungen nach SemVer (z. B. `v1.2.2` / `v1.3.0`) entwickeln und per Git-Tag automatisch releasen.
 
 ## 4. Feste Arbeitsregel für dich als KI (ab sofort immer anwenden)
 - Beende **JEDE** deiner Antworten ganz unten mit genau einer dieser Status-Zeilen:
