@@ -40,7 +40,14 @@ from treibwerk.core.amd_adrenalin import (
     is_amd_web_installer,
 )
 from treibwerk.core.nvidia_cleanstall import NvidiaCleanstallOptions, inspect_nvidia_archive_components
-from treibwerk.core.backup_vault import export_network_drivers
+from treibwerk.core.backup_vault import (
+    backup_single_driver,
+    delete_backup_entry,
+    export_network_drivers,
+    resolve_broken_oem_infs_for_backup,
+    rollback_to_backup,
+    verify_backup_integrity,
+)
 from treibwerk.core.game_components import (
     GameComponentInfo,
     detect_game_components,
@@ -83,11 +90,18 @@ from treibwerk.models import (
     CleanupSafetyState,
     PreFlightReport,
     QueuedDriverDownload,
+    RollbackResult,
     SystemHealthReport,
     TransferProgress,
     UpdateCandidate,
 )
-from treibwerk.ui.dialogs import AmdDirectCenterDialog, AmdInstallModeDialog, NvidiaInstallModeDialog
+from treibwerk.ui.dialogs import (
+    AmdDirectCenterDialog,
+    AmdInstallModeDialog,
+    ManualDriverBackupDialog,
+    NvidiaInstallModeDialog,
+    RollbackConfirmDialog,
+)
 from treibwerk.ui.settings_dialog import SettingsDialog, load_app_settings
 from treibwerk.ui.theme import ElidedLabel, apply_windows_titlebar_theme, build_stylesheet, create_app_icon, create_nav_icon
 from treibwerk.ui.views.backup_view import BackupView
@@ -343,6 +357,10 @@ class MainWindow(QMainWindow):
         self.backup_view.request_export_html.connect(self.export_system_html_report)
         self.backup_view.request_export_json.connect(self.export_system_json_report)
         self.backup_view.request_filter_audit.connect(self._refresh_audit_log)
+        self.backup_view.request_rollback_backup.connect(self._on_request_rollback_backup)
+        self.backup_view.request_verify_backup.connect(self._on_request_verify_backup)
+        self.backup_view.request_delete_backup.connect(self._on_request_delete_backup)
+        self.backup_view.request_manual_backup.connect(self._on_request_manual_backup)
 
     def set_nav_badge(self, idx: int, text: str = "", alert: bool = False) -> None:
         if 0 <= idx < len(self._nav_tiles):
@@ -1338,7 +1356,13 @@ class MainWindow(QMainWindow):
         if not session.success:
             QMessageBox.warning(self, "Installation Hinweis", f"{session.summary}\n\n{session.details}")
             return
-        QMessageBox.information(self, "Installation abgeschlossen", session.summary)
+        msg_ok = session.summary
+        if session.pre_install_backups:
+            msg_ok += (
+                "\n\nHinweis: Der vorherige Treiber wurde automatisch gesichert und kann jederzeit "
+                "unter Protokoll → Treiber-Rollback & Sicherungs-Tresor wiederhergestellt werden."
+            )
+        QMessageBox.information(self, "Installation abgeschlossen", msg_ok)
 
     def _load_saved_nvidia_profile(self) -> Optional[NvidiaCleanstallOptions]:
         raw = self.audit_db.get_setting("nvidia_cleanstall_profile_json", "")
@@ -1620,4 +1644,199 @@ class MainWindow(QMainWindow):
             pass_progress=True,
             status_start="Ermittle offizielles AMD-WHQL-Paket...",
             on_err=_err,
+        )
+
+    # ======================================================================
+    # 5. JEDERZEIT-ROLLBACK & SICHERUNGS-TRESOR
+    # ======================================================================
+    def _on_request_rollback_backup(self, entry: BackupEntry) -> None:
+        if self._transfer_busy or self._scan_busy:
+            QMessageBox.information(
+                self,
+                "Vorgang aktiv",
+                "Bitte warten Sie, bis der laufende Scan, Download oder die Installation abgeschlossen ist.",
+            )
+            return
+
+        devs = self.inventory.connected_devices if self.inventory else None
+        broken_oems, active_drv, active_ver = resolve_broken_oem_infs_for_backup(
+            entry,
+            current_devices=devs,
+        )
+        dlg = RollbackConfirmDialog(
+            entry,
+            broken_oems,
+            active_driver_now=active_drv,
+            active_version_now=active_ver,
+            parent=self,
+        )
+        if not dlg.exec():
+            return
+
+        if not is_admin():
+            if relaunch_as_admin():
+                self.close()
+            else:
+                QMessageBox.warning(self, "Administratorrechte", "Für das Treiber-Rollback sind Administratorrechte nötig.")
+            return
+
+        ignore_after = dlg.ignore_device_after
+        create_rp = dlg.create_restore_point
+        self._transfer_busy = True
+        self.backup_view.set_busy(True, "Deinstalliere fehlerhaften Treiber und stelle Vorversion wieder her...")
+
+        def _done(rb: RollbackResult) -> None:
+            self._transfer_busy = False
+            self.backup_view.set_busy(False)
+            self._refresh_vault_and_audit()
+            if ignore_after and entry.device_instance_id:
+                self.audit_db.ignore_update(
+                    entry.device_instance_id,
+                    device_name=entry.device_name or entry.label,
+                    version=entry.replaced_by_version or active_ver or "-",
+                )
+                self._refresh_tools_state()
+            if rb.needs_reboot:
+                nm = entry.device_name or entry.label
+                if nm and nm not in self._session_reboot_devices:
+                    self._session_reboot_devices.append(nm)
+                reasons = list(self.health.reboot_reasons) if self.health else []
+                if "Treiber-Rollback erfordert einen Neustart" not in reasons:
+                    reasons.append("Treiber-Rollback erfordert einen Neustart")
+                self.updates_view.set_reboot_status(True, self._session_reboot_devices, reasons)
+            if rb.success:
+                self._refresh_driverstore_after_cleanup()
+                extra = ""
+                if rb.active_driver_after or rb.active_version_after:
+                    extra = f"\nAktiver Treiber jetzt: {rb.active_driver_after or '-'} (v{rb.active_version_after or '-'})"
+                if ignore_after and entry.device_instance_id:
+                    extra += "\nDas Gerät wurde zusätzlich auf die Ignorier-Liste gesetzt."
+                QMessageBox.information(self, "Treiber-Rollback abgeschlossen", f"{rb.summary}{extra}")
+            else:
+                detail_txt = f"\n\n{rb.details}" if rb.details else ""
+                QMessageBox.warning(self, "Treiber-Rollback Hinweis", f"{rb.summary}{detail_txt}")
+
+        def _err(err: str) -> None:
+            self._transfer_busy = False
+            self.backup_view.set_busy(False, "Rollback fehlgeschlagen.")
+            QMessageBox.critical(self, "Rollback-Fehler", self._first_error_line(err))
+
+        self._run_bg(
+            rollback_to_backup,
+            _done,
+            entry,
+            current_devices=devs,
+            create_restore_point=create_rp,
+            audit_db=self.audit_db,
+            pass_progress=True,
+            status_start="Führe Treiber-Rollback aus...",
+            on_err=_err,
+        )
+
+    def _on_request_verify_backup(self, entry: BackupEntry) -> None:
+        ok, errs = verify_backup_integrity(entry)
+        if ok:
+            QMessageBox.information(
+                self,
+                "SHA-256-Prüfung bestanden",
+                f"Alle {entry.file_count} gesicherten Dateien von '{entry.label}' sind vollständig und unverändert.",
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "SHA-256-Prüfung fehlgeschlagen",
+                "Die Sicherung weist Abweichungen auf:\n\n" + "\n".join(errs[:10]),
+            )
+
+    def _on_request_delete_backup(self, entry: BackupEntry) -> None:
+        if self._transfer_busy or self._scan_busy:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Sicherung löschen",
+            f"Soll die Treiber-Sicherung '{entry.label}' wirklich entfernt werden?\n"
+            "Danach ist für diesen Eintrag kein Rollback über Treibwerk mehr möglich.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        ok, msg = delete_backup_entry(entry, audit_db=self.audit_db)
+        self._refresh_vault_and_audit()
+        if ok:
+            self.lbl_status_msg.setText(msg)
+        else:
+            QMessageBox.warning(self, "Löschen fehlgeschlagen", msg)
+
+    def _on_request_manual_backup(self) -> None:
+        if self._transfer_busy or self._scan_busy:
+            QMessageBox.information(
+                self,
+                "Vorgang aktiv",
+                "Bitte warten Sie, bis der laufende Scan oder Transfer abgeschlossen ist.",
+            )
+            return
+
+        if self.inventory is not None:
+            self._open_manual_backup_dialog(self.inventory)
+            return
+
+        self._scan_busy = True
+        self.backup_view.set_busy(True, "Lese installierte Gerätetreiber ein...")
+
+        def _inv_done(inv: SystemInventory) -> None:
+            self._scan_busy = False
+            self.backup_view.set_busy(False)
+            self.inventory = inv
+            self._open_manual_backup_dialog(inv)
+
+        def _inv_err(err: str) -> None:
+            self._scan_busy = False
+            self.backup_view.set_busy(False, "Gerätescan fehlgeschlagen.")
+            QMessageBox.critical(self, "Scan-Fehler", self._first_error_line(err))
+
+        self._run_bg(
+            scan_system_inventory,
+            _inv_done,
+            pass_progress=True,
+            status_start="Lese installierte Gerätetreiber...",
+            on_err=_inv_err,
+        )
+
+    def _open_manual_backup_dialog(self, inv: SystemInventory) -> None:
+        dlg = ManualDriverBackupDialog(inv.connected_devices, parent=self)
+        if not dlg.exec() or dlg.selected_device is None:
+            return
+        dev = dlg.selected_device
+
+        self._transfer_busy = True
+        self.backup_view.set_busy(True, f"Sichere {dev.description} ({dev.driver_name})...")
+
+        def _bkp_done(entry: BackupEntry) -> None:
+            self._transfer_busy = False
+            self.backup_view.set_busy(False)
+            self._refresh_vault_and_audit()
+            QMessageBox.information(
+                self,
+                "Treiber gesichert",
+                f"'{dev.description}' ({dev.driver_name} v{dev.driver_version or '-'}) wurde "
+                f"SHA-256-verifiziert im Sicherungs-Tresor abgelegt ({entry.file_count} Dateien).",
+            )
+
+        def _bkp_err(err: str) -> None:
+            self._transfer_busy = False
+            self.backup_view.set_busy(False, "Sicherung fehlgeschlagen.")
+            QMessageBox.critical(self, "Sicherung fehlgeschlagen", self._first_error_line(err))
+
+        self._run_bg(
+            backup_single_driver,
+            _bkp_done,
+            dev.driver_name,
+            backup_type="SINGLE_DRIVER",
+            label=f"Manuelle Sicherung: {dev.description} ({dev.driver_name})",
+            device=dev,
+            audit_db=self.audit_db,
+            pass_progress=False,
+            status_start=f"Sichere {dev.driver_name}...",
+            on_err=_bkp_err,
         )

@@ -284,6 +284,25 @@ class BackupEntry:
     emergency_script_path: str = ""
     restored_at: str = ""
     notes: str = ""
+    replaced_by_infs: list[str] = field(default_factory=list)
+    replaced_by_version: str = ""
+    replaced_by_title: str = ""
+
+
+@dataclass
+class RollbackResult:
+    """Ergebnis eines vollständigen Treiber-Rollbacks (Deinstallation + Wiederherstellung)."""
+    success: bool
+    needs_reboot: bool = False
+    removed_infs: list[str] = field(default_factory=list)
+    staged_infs: list[str] = field(default_factory=list)
+    installed_infs: list[str] = field(default_factory=list)
+    active_driver_after: str = ""
+    active_version_after: str = ""
+    post_rollback_healthy: bool = True
+    post_rollback_problems: list[str] = field(default_factory=list)
+    summary: str = ""
+    details: str = ""
 
 
 @dataclass

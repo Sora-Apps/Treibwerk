@@ -523,3 +523,62 @@ def scan_system_inventory(progress_cb: Optional[Callable[[str], None]] = None) -
         )
     )
     return inv
+
+
+def query_device_active_driver(instance_id: str) -> Optional[dict[str, object]]:
+    """Fragt den aktuell aktiven Treiber eines einzelnen Geräts schnell via pnputil XML ab."""
+    inst_clean = (instance_id or "").strip()
+    if not inst_clean:
+        return None
+
+    rc, root, _ = run_pnputil_xml(
+        ["/enum-devices", "/instanceid", inst_clean, "/drivers"],
+        timeout=30,
+    )
+    if rc != 0 or root is None:
+        return None
+
+    dev_el = root.find("Device")
+    if dev_el is None:
+        return None
+
+    drv_name = (dev_el.findtext("DriverName") or "").strip()
+    desc = (dev_el.findtext("DeviceDescription") or inst_clean).strip()
+    status = (dev_el.findtext("Status") or "").strip()
+    prob_code = _parse_problem_code(dev_el.findtext("ProblemCode") or "0", default=0)
+
+    orig_name = ""
+    drv_ver = ""
+    drv_date = ""
+    matching_oem_infs: list[str] = []
+    seen_oems: set[str] = set()
+
+    for m_el in dev_el.findall("./MatchingDrivers/DriverName"):
+        m_drv = (m_el.attrib.get("DriverName") or "").strip()
+        m_orig = (m_el.findtext("OriginalName") or m_drv).strip()
+        m_date, m_ver = _parse_pnputil_version(m_el.findtext("DriverVersion") or "")
+        m_stat = (m_el.findtext("Status") or "").strip().lower()
+
+        if re.fullmatch(r"oem\d+\.inf", m_drv, re.IGNORECASE):
+            low = m_drv.lower()
+            if low not in seen_oems:
+                seen_oems.add(low)
+                matching_oem_infs.append(low)
+
+        is_installed = ("installed" in m_stat) or (drv_name and m_drv.lower() == drv_name.lower())
+        if is_installed and (not drv_ver or "installed" in m_stat):
+            orig_name = m_orig
+            drv_ver = m_ver
+            drv_date = m_date
+
+    return {
+        "instance_id": (dev_el.attrib.get("InstanceId") or inst_clean).strip(),
+        "description": desc,
+        "driver_name": drv_name,
+        "original_name": orig_name or drv_name,
+        "driver_version": drv_ver,
+        "driver_date": drv_date,
+        "status": status,
+        "problem_code": prob_code,
+        "matching_oem_infs": matching_oem_infs,
+    }

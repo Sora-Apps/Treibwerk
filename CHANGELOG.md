@@ -2,6 +2,17 @@
 
 Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/lang/de/) dokumentiert.
 
+## [1.2.0] - 2026-12-07
+
+### Neu
+- **Jederzeit-Treiber-Rollback:** Fehlerhafte neu installierte Treiber (z. B. ein problematischer WLAN-Treiber) lassen sich jederzeit über den Sicherungs-Tresor deinstallieren (`pnputil /delete-driver ... /uninstall /force`), während zuvor das gesicherte Vorgängerpaket SHA-256-verifiziert im DriverStore bereitgestellt und direkt wieder installiert wird (inkl. `/scan-devices`, Peel-Off-Retry bei Code `259`, Unterstützung älterer Backups sowie Windows-Inbox-Rückfallpunkten `INBOX_FALLBACK`).
+- **Interaktiver Sicherungs-Tresor (*Protokoll → Treiber-Rollback & Sicherungs-Tresor*):** Zeigt nun *Vorheriger Treiber*, *Ersetzt durch* und *Status* an und bietet direkte Schaltflächen für **Treiber zurücksetzen**, **SHA-256** (Integritätsprüfung), **Ordner**, **Löschen** sowie **Aktiven Treiber sichern...** (`ManualDriverBackupDialog`). Der Rollback-Bestätigungsdialog (`RollbackConfirmDialog`) ermöglicht zudem das direkte **Ignorieren künftiger Updates für dieses Gerät**.
+- **Sicherheitsprotokoll CSV-Export:** Gefilterte Einträge im *Sicherheitsprotokoll* können direkt als UTF-8-SIG-CSV-Datei exportiert werden.
+
+### Behoben & Verbessert
+- **Treiber-Verknüpfung bei WUA- & Hersteller-Updates:** Fehlender `scan_oem_driver_packages`-Import in `safe_installer.py` behoben, sodass neu installierte OEM-Pakete zuverlässig erfasst und mit dem vorherigen Backup (`replaced_by_infs`, `replaced_by_version`, `replaced_by_title`, aktualisiertes `EmergencyRollback.ps1`) verknüpft werden.
+- **Abwärtskompatible Datenbank-Migration:** Bestehende `treibwerk_audit.db`-Datenbanken werden beim Start automatisch um die neuen Rollback-Spalten erweitert.
+
 ## [1.1.0] - 2026-12-07
 
 ### Neu

@@ -41,11 +41,19 @@ from treibwerk.core.nvidia_cleanstall import (
 )
 from treibwerk.core.backup_vault import (
     backup_single_driver,
+    create_inbox_fallback_record,
     create_system_restore_point,
+    is_valid_oem_inf,
+    record_backup_replacement,
     restore_backup,
+    rollback_to_backup,
     verify_backup_integrity,
 )
-from treibwerk.core.scanner import scan_problem_devices_map
+from treibwerk.core.scanner import (
+    query_device_active_driver,
+    scan_oem_driver_packages,
+    scan_problem_devices_map,
+)
 from treibwerk.core.vendor_drivers import verify_vendor_installer_exe
 from treibwerk.core.whql_crypto import verify_driver_package_whql
 from treibwerk.models import (
@@ -195,6 +203,13 @@ def install_verified_inf_package(
                     if audit_db:
                         audit_db.log("INSTALL", "Abbruch (Backup fehlgeschlagen)", dev.driver_name, str(exc), "ERROR")
                     return res
+            elif dev.driver_name:
+                bkp = create_inbox_fallback_record(
+                    dev,
+                    label=f"Vor Update (Inbox): {dev.description} ({dev.driver_name})",
+                    audit_db=audit_db,
+                )
+                res.pre_install_backups.append(bkp)
 
     if system_devices is not None:
         before_problems = {
@@ -230,6 +245,12 @@ def install_verified_inf_package(
 
     res.needs_reboot = rc == 3010
     res.success = True
+    _link_backups_with_installed_driver(
+        res,
+        installed_title=inf_path.name,
+        installed_version=report.parsed_inf.driver_version if report.parsed_inf else "",
+        audit_db=audit_db,
+    )
 
     # --- SCHRITT 4: SOFORTIGER POST-INSTALL-GESUNDHEITSTEST ---
     if progress_cb:
@@ -304,6 +325,13 @@ def install_wua_update(
             except Exception as exc:
                 res.summary = f"Sicherheitsabbruch: Aktueller Treiber konnte nicht gesichert werden: {exc}"
                 return res
+        elif matched_device.driver_name:
+            bkp = create_inbox_fallback_record(
+                matched_device,
+                label=f"Vor WUA-Update (Inbox): {matched_device.description}",
+                audit_db=audit_db,
+            )
+            res.pre_install_backups.append(bkp)
 
     if progress_cb:
         progress_cb(f"Schritt 3/4: Lade & installiere offizielles Windows Update '{candidate.title}'...")
@@ -376,6 +404,12 @@ $inRes = $installer.Install()
         res.installed_oem_infs = sorted(after_oems - before_oems)
     except Exception:
         pass
+    _link_backups_with_installed_driver(
+        res,
+        installed_title=candidate.title,
+        installed_version=candidate.new_version,
+        audit_db=audit_db,
+    )
 
     if progress_cb:
         progress_cb("Schritt 4/4: Prüfe Gerätegesundheit nach Windows Update...")
@@ -426,6 +460,51 @@ def verify_post_install_health(
     return (len(problems) == 0), problems
 
 
+def _link_backups_with_installed_driver(
+    res: InstallSessionResult,
+    *,
+    installed_title: str = "",
+    installed_version: str = "",
+    audit_db: Optional[AuditDatabase] = None,
+) -> None:
+    """Verknüpft vorab erstellte Backups mit dem neu installierten OEM-Treiber für jederzeitigen Rollback."""
+    if not res.pre_install_backups:
+        return
+    for bkp in res.pre_install_backups:
+        cand_infs: list[str] = [
+            x.lower() for x in (res.installed_oem_infs or []) if is_valid_oem_inf(x)
+        ]
+        ver_after = str(installed_version or "").strip()
+        if bkp.device_instance_id:
+            try:
+                live = query_device_active_driver(bkp.device_instance_id)
+            except Exception:
+                live = None
+            if live is not None:
+                live_drv = str(live.get("driver_name") or "").strip().lower()
+                live_ver = str(live.get("driver_version") or "").strip()
+                if live_ver:
+                    ver_after = live_ver
+                if is_valid_oem_inf(live_drv):
+                    is_diff = (
+                        bkp.backup_type == "INBOX_FALLBACK"
+                        or live_drv != (bkp.published_inf or "").strip().lower()
+                        or (bool(bkp.driver_version) and bool(live_ver) and live_ver.lower() != bkp.driver_version.strip().lower())
+                    )
+                    if is_diff and live_drv not in cand_infs:
+                        cand_infs.append(live_drv)
+        if bkp.backup_type != "INBOX_FALLBACK" and bkp.published_inf and ver_after == (bkp.driver_version or "").strip():
+            cand_infs = [c for c in cand_infs if c != bkp.published_inf.strip().lower()]
+        if cand_infs or ver_after or installed_title:
+            record_backup_replacement(
+                bkp,
+                cand_infs,
+                replaced_by_version=ver_after,
+                replaced_by_title=installed_title,
+                audit_db=audit_db,
+            )
+
+
 def rollback_session(
     session: InstallSessionResult,
     audit_db: Optional[AuditDatabase] = None,
@@ -438,41 +517,22 @@ def rollback_session(
             "Nutzen Sie den angelegten Windows-Systemwiederherstellungspunkt.",
         )
 
-    # Zuerst Integrität aller Backups verifizieren, bevor ein neuer Treiber entfernt wird!
-    for bkp in session.pre_install_backups:
-        ok_int, errs = verify_backup_integrity(bkp)
-        if not ok_int:
-            msg = f"Rollback abgebrochen — Sicherung '{bkp.published_inf}' beschädigt:\n" + "\n".join(errs)
-            if audit_db:
-                audit_db.log("ROLLBACK", "Rollback blockiert (Integrität)", bkp.published_inf, msg, "ERROR")
-            return False, msg
-
     logs: list[str] = []
-    backed_names = {b.published_inf.lower() for b in session.pre_install_backups if b.published_inf}
-    for new_oem in session.installed_oem_infs:
-        if new_oem.lower() not in backed_names and re.fullmatch(r"oem\d+\.inf", new_oem, re.IGNORECASE):
-            rc_del, out_del, err_del = run_cmd(
-                ["pnputil.exe", "/delete-driver", new_oem, "/uninstall", "/force"],
-                timeout=120,
-            )
-            logs.append(f"[Entferne neues Paket {new_oem}] Code {rc_del} {(err_del or out_del).strip()}".strip())
-
     all_ok = True
     for bkp in session.pre_install_backups:
-        ok, msg = restore_backup(bkp, install_immediately=True, audit_db=audit_db)
-        logs.append(f"[{bkp.published_inf}] {msg}")
-        if not ok:
+        rb = rollback_to_backup(
+            bkp,
+            extra_broken_infs=session.installed_oem_infs,
+            audit_db=audit_db,
+            settle_seconds=0.5,
+        )
+        logs.append(f"[{bkp.published_inf or bkp.device_name}] {rb.summary}")
+        if rb.details:
+            logs.append(rb.details)
+        if not rb.success:
             all_ok = False
 
     session.rolled_back = all_ok
-    if audit_db:
-        audit_db.log(
-            "ROLLBACK",
-            "Watchdog-/Sofort-Rollback ausgeführt",
-            ", ".join(b.published_inf for b in session.pre_install_backups),
-            "\n".join(logs),
-            "SUCCESS" if all_ok else "ERROR",
-        )
     return all_ok, "\n".join(logs)
 
 
@@ -571,6 +631,13 @@ def install_verified_vendor_exe(
                 except Exception as exc:
                     res.summary = f"Sicherheitsabbruch: Aktueller Treiber '{dev.driver_name}' konnte nicht gesichert werden: {exc}"
                     return res
+            elif backup_existing and dev.driver_name and not dev.driver_name.lower().startswith("oem"):
+                bkp = create_inbox_fallback_record(
+                    dev,
+                    label=f"Vor {expected_vendor}-Direktupdate (Inbox): {dev.description}",
+                    audit_db=audit_db,
+                )
+                res.pre_install_backups.append(bkp)
 
     if system_devices is not None:
         before_problems = {
@@ -694,6 +761,13 @@ def install_verified_vendor_exe(
         res.installed_oem_infs = sorted(after_oems - before_oems)
     except Exception:
         pass
+    if res.success or res.installed_oem_infs:
+        _link_backups_with_installed_driver(
+            res,
+            installed_title=item.candidate.title,
+            installed_version=item.candidate.new_version,
+            audit_db=audit_db,
+        )
     if res.success and used_cleanstall:
         assert nvidia_cleanstall_options is not None
         nv_gpu_ids = [

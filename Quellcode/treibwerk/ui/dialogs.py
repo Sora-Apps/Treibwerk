@@ -32,7 +32,7 @@ from treibwerk.config import CLEANUP_CONFIRMATION_WORD, get_class_display_name_d
 from treibwerk.core.amd_adrenalin import AmdAdrenalinOptions
 from treibwerk.core.nvidia_cleanstall import NvidiaCleanstallOptions
 from treibwerk.core.portable_guard import PortableFolderStatus, assess_portable_folder
-from treibwerk.models import CleanupAssessment, DeviceInfo, UpdateCandidate, format_bytes_de, format_date_de
+from treibwerk.models import BackupEntry, CleanupAssessment, DeviceInfo, UpdateCandidate, format_bytes_de, format_date_de
 from treibwerk.ui.theme import (
     ElidedLabel,
     apply_windows_titlebar_theme,
@@ -1716,3 +1716,245 @@ class DriverDetailsDialog(QDialog):
         self.btn_close.clicked.connect(self.accept)
         foot.addWidget(self.btn_close)
         root.addLayout(foot)
+
+
+class RollbackConfirmDialog(QDialog):
+    """Bestätigungsdialog für jederzeitiges Zurücksetzen auf den vorherigen Treiber."""
+
+    def __init__(
+        self,
+        entry: BackupEntry,
+        broken_oem_infs: list[str],
+        active_driver_now: str = "",
+        active_version_now: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.entry = entry
+        self.broken_oem_infs = list(broken_oem_infs)
+        self.setWindowTitle("Auf vorherigen Treiber zurücksetzen")
+        self.setWindowIcon(create_app_icon(64))
+        self.resize(700, 490)
+        self.setMinimumSize(640, 440)
+        _apply_dialog_titlebar(self, parent)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        banner = QFrame()
+        banner.setObjectName("BannerWarn")
+        b_lay = QVBoxLayout(banner)
+        b_lay.setContentsMargins(14, 10, 14, 10)
+        b_lay.setSpacing(4)
+        lbl_b_title = QLabel("Sicherer 3-Schritte-Rollback (vorheriger Treiber zuerst bereitgestellt)")
+        lbl_b_title.setProperty("role", "section")
+        b_lay.addWidget(lbl_b_title)
+        if entry.backup_type == "INBOX_FALLBACK":
+            step_txt = (
+                "1. Das neu installierte OEM-Treiberpaket wird vollständig deinstalliert und aus dem DriverStore entfernt.\n"
+                "2. Windows bindet anschließend automatisch den vorherigen Windows-Inbox-Treiber wieder an das Gerät."
+            )
+        else:
+            step_txt = (
+                "1. SHA-256-Integritätsprüfung des Backups und Vorab-Bereitstellung im DriverStore (Fail-Closed).\n"
+                "2. Deinstallation & Entfernung des fehlerhaften aktuellen Treibers via pnputil.\n"
+                "3. Direkte Installation und Aktivierung des vorherigen Treibers."
+            )
+        lbl_b_desc = QLabel(step_txt)
+        lbl_b_desc.setWordWrap(True)
+        lbl_b_desc.setProperty("role", "muted")
+        b_lay.addWidget(lbl_b_desc)
+        root.addWidget(banner)
+
+        info_card = QFrame()
+        info_card.setObjectName("Card")
+        i_lay = QVBoxLayout(info_card)
+        i_lay.setContentsMargins(14, 12, 14, 12)
+        i_lay.setSpacing(6)
+
+        dev_txt = entry.device_name or entry.label or "-"
+        broken_list_txt = ", ".join(broken_oem_infs) if broken_oem_infs else (active_driver_now or "Kein aktives OEM-Paket erkannt")
+        cur_ver_txt = active_version_now or entry.replaced_by_version or ""
+        if cur_ver_txt:
+            broken_list_txt = f"{broken_list_txt} (v{cur_ver_txt})"
+
+        prev_txt = entry.published_inf or "-"
+        if entry.driver_version:
+            prev_txt = f"{prev_txt} · v{entry.driver_version}"
+        if entry.provider:
+            prev_txt = f"{prev_txt} · {entry.provider}"
+
+        if entry.backup_type == "INBOX_FALLBACK":
+            status_txt = "Windows-Inbox-Rückfallpunkt (keine separaten Backup-Dateien nötig)"
+        elif entry.backup_path and Path(entry.backup_path).is_dir():
+            status_txt = f"SHA-256-Tresor vorhanden ({entry.file_count} Dateien)"
+        else:
+            status_txt = "Sicherungsordner nicht gefunden"
+
+        for cap, val in (
+            ("Gerät:", dev_txt),
+            ("Aktueller / kaputter Treiber (wird deinstalliert):", broken_list_txt),
+            ("Vorheriger Treiber (wird wiederhergestellt):", prev_txt),
+            ("Sicherungsstatus:", status_txt),
+        ):
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            lbl_k = QLabel(cap)
+            lbl_k.setProperty("role", "muted")
+            lbl_k.setFixedWidth(265)
+            lbl_v = QLabel(val)
+            lbl_v.setWordWrap(True)
+            lbl_v.setStyleSheet("font-weight: 600;")
+            row.addWidget(lbl_k, 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(lbl_v, 1)
+            i_lay.addLayout(row)
+        root.addWidget(info_card)
+
+        self.chk_ignore_device = QCheckBox(
+            "Weitere Updates für dieses Gerät künftig ignorieren (z. B. fehlerhafter WLAN-Treiber)"
+        )
+        self.chk_ignore_device.setEnabled(bool(entry.device_instance_id))
+        self.chk_ignore_device.setChecked(False)
+        root.addWidget(self.chk_ignore_device)
+
+        self.chk_restore_point = QCheckBox(
+            "Vor dem Rollback zusätzlich Windows-Systemwiederherstellungspunkt erstellen"
+        )
+        self.chk_restore_point.setChecked(False)
+        root.addWidget(self.chk_restore_point)
+
+        root.addStretch(1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        self.btn_cancel = QPushButton("Abbrechen")
+        self.btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(self.btn_cancel)
+
+        self.btn_confirm = QPushButton("Treiber zurücksetzen")
+        self.btn_confirm.setProperty("variant", "warning")
+        self.btn_confirm.clicked.connect(self.accept)
+        btns.addWidget(self.btn_confirm)
+        root.addLayout(btns)
+
+    @property
+    def ignore_device_after(self) -> bool:
+        return self.chk_ignore_device.isChecked() and self.chk_ignore_device.isEnabled()
+
+    @property
+    def create_restore_point(self) -> bool:
+        return self.chk_restore_point.isChecked()
+
+
+class ManualDriverBackupDialog(QDialog):
+    """Dialog zur Auswahl eines aktiven OEM-Treibers für eine manuelle Sicherung."""
+
+    def __init__(self, devices: list[DeviceInfo], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Aktiven Gerätetreiber sichern")
+        self.setWindowIcon(create_app_icon(64))
+        self.resize(780, 500)
+        self.setMinimumSize(680, 440)
+        _apply_dialog_titlebar(self, parent)
+
+        self._all_devices: list[DeviceInfo] = sorted(
+            [d for d in devices if d.is_connected and (d.driver_name or "").lower().startswith("oem")],
+            key=lambda d: (d.class_name.lower(), d.description.lower()),
+        )
+        self._visible_devices: list[DeviceInfo] = []
+        self.selected_device: Optional[DeviceInfo] = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        lbl_intro = QLabel(
+            "Wählen Sie einen aktuell installierten OEM-Treiber aus, um ihn SHA-256-verifiziert "
+            "inkl. Notfall-Rollback-Skript im Sicherungs-Tresor abzulegen."
+        )
+        lbl_intro.setProperty("role", "muted")
+        lbl_intro.setWordWrap(True)
+        root.addWidget(lbl_intro)
+
+        self.inp_search = QLineEdit()
+        self.inp_search.setPlaceholderText("Gerät, Kategorie, OEM-Paket oder Anbieter suchen...")
+        self.inp_search.setClearButtonEnabled(True)
+        self.inp_search.textChanged.connect(self._render_table)
+        root.addWidget(self.inp_search)
+
+        self.tbl_devices = QTableWidget(0, 5)
+        self.tbl_devices.setHorizontalHeaderLabels(["Gerät", "Kategorie", "OEM-Paket", "Version", "Anbieter"])
+        self.tbl_devices.verticalHeader().setVisible(False)
+        self.tbl_devices.setAlternatingRowColors(True)
+        self.tbl_devices.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_devices.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_devices.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.tbl_devices.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_devices.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tbl_devices.setWordWrap(False)
+
+        hdr = self.tbl_devices.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.tbl_devices.setColumnWidth(1, 130)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.tbl_devices.setColumnWidth(2, 95)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.tbl_devices.setColumnWidth(3, 120)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_devices.setColumnWidth(4, 150)
+
+        self.tbl_devices.itemSelectionChanged.connect(self._on_selection_changed)
+        self.tbl_devices.cellDoubleClicked.connect(lambda _r, _c: self._accept_selected())
+        root.addWidget(self.tbl_devices, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        self.btn_cancel = QPushButton("Abbrechen")
+        self.btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(self.btn_cancel)
+
+        self.btn_backup = QPushButton("Ausgewählten Treiber sichern")
+        self.btn_backup.setProperty("variant", "primary")
+        self.btn_backup.setEnabled(False)
+        self.btn_backup.clicked.connect(self._accept_selected)
+        btns.addWidget(self.btn_backup)
+        root.addLayout(btns)
+
+        self._render_table()
+
+    def _render_table(self) -> None:
+        q = self.inp_search.text().strip().lower()
+        vis: list[DeviceInfo] = []
+        for dev in self._all_devices:
+            cat_de = get_class_display_name_de(dev.class_name)
+            if q:
+                blob = f"{dev.description} {cat_de} {dev.driver_name} {dev.driver_version} {dev.driver_provider}".lower()
+                if q not in blob:
+                    continue
+            vis.append(dev)
+
+        self._visible_devices = vis
+        self.tbl_devices.setRowCount(len(vis))
+        for r, dev in enumerate(vis):
+            cat_de = get_class_display_name_de(dev.class_name)
+            self.tbl_devices.setItem(r, 0, QTableWidgetItem(dev.description))
+            self.tbl_devices.setItem(r, 1, QTableWidgetItem(cat_de))
+            self.tbl_devices.setItem(r, 2, QTableWidgetItem(dev.driver_name))
+            self.tbl_devices.setItem(r, 3, QTableWidgetItem(dev.driver_version or "-"))
+            self.tbl_devices.setItem(r, 4, QTableWidgetItem(dev.driver_provider or "-"))
+        if vis:
+            self.tbl_devices.selectRow(0)
+        self._on_selection_changed()
+
+    def _on_selection_changed(self) -> None:
+        row = self.tbl_devices.currentRow()
+        ok = 0 <= row < len(self._visible_devices)
+        self.btn_backup.setEnabled(ok)
+
+    def _accept_selected(self) -> None:
+        row = self.tbl_devices.currentRow()
+        if 0 <= row < len(self._visible_devices):
+            self.selected_device = self._visible_devices[row]
+            self.accept()

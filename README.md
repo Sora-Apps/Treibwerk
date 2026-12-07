@@ -51,8 +51,8 @@ Beim Start von `Treibwerk-Setup.exe` stehen zwei vollwertige Modi zur Wahl:
 
 4. **Protokoll**
    - **100 % Deutsch** mit zwei Reitern:
-     - **Export & Berichte:** Offline-Netzwerktreiber-Export sowie HTML- und JSON-Systemberichte.
-     - **Sicherheitsprotokoll:** Durchsuchbare SQLite-WAL-Datenbank (`Daten\treibwerk_audit.db`) mit Kategoriefilter und Detail-Vorschau.
+     - **Export & Berichte:** Interaktiver **Treiber-Rollback & Sicherungs-Tresor** (fehlerhafte Treiber deinstallieren & vorherige Version direkt wiederherstellen, manuelle OEM-Treiber-Sicherung, SHA-256-Prüfung & Inbox-Rückfall), Offline-Netzwerktreiber-Export sowie HTML- und JSON-Systemberichte.
+     - **Sicherheitsprotokoll:** Durchsuchbare SQLite-WAL-Datenbank (`Daten\treibwerk_audit.db`) mit Kategoriefilter, CSV-Export und Detail-Vorschau.
 
 ---
 
@@ -75,8 +75,8 @@ Jede `.inf`-, `.cab`-, `.zip`-Datei und jeder Treiberordner wird isoliert geprü
 9. **Versions- & Downgrade-Schutz** gegen die aktuell laufende Treiberversion
 10. **Boot- & Systemschutz-Einstufung** (Speicher/NVMe, Chipsatz, GPU, Netzwerk)
 
-### 3. Transaktionaler Schutzschild & 25-Sekunden-Rollback-Watchdog
-Vor jeder Treiberinstallation erstellt Treibwerk automatisch einen **Windows-Systemwiederherstellungspunkt** sowie ein **SHA-256-verifiziertes Treiber-Backup** inkl. **`EmergencyRollback.ps1`** (funktioniert auch im Abgesicherten Modus). Nach der Installation prüft der **Post-Install-Gesundheitstest** (`ConfigManagerErrorCode == 0`), und der **25-Sekunden-Rollback-Watchdog** stellt bei ausbleibender Bestätigung automatisch die Vorversion wieder her.
+### 3. Transaktionaler Schutzschild, 25-Sekunden-Watchdog & Jederzeit-Rollback
+Vor jeder Treiberinstallation erstellt Treibwerk automatisch einen **Windows-Systemwiederherstellungspunkt** sowie ein **SHA-256-verifiziertes Treiber-Backup** (bzw. einen **Inbox-Rückfallpunkt** bei Windows-Standardtreibern) inkl. **`EmergencyRollback.ps1`** (funktioniert auch im Abgesicherten Modus). Nach der Installation prüft der **Post-Install-Gesundheitstest** (`ConfigManagerErrorCode == 0`), und der **25-Sekunden-Rollback-Watchdog** stellt bei ausbleibender Bestätigung automatisch die Vorversion wieder her. Über **Protokoll → Treiber-Rollback & Sicherungs-Tresor** lässt sich zudem jederzeit ein fehlerhafter neuer Treiber deinstallieren und direkt durch die gesicherte Vorversion ersetzen.
 
 ---
 

@@ -251,6 +251,7 @@ class TestVendorDrivers(unittest.TestCase):
             with patch.object(safe_installer, "verify_vendor_installer_exe", return_value=(True, "OK")), \
                  patch.object(safe_installer, "is_admin", return_value=True), \
                  patch.object(safe_installer, "verify_post_install_health", return_value=(True, [])), \
+                 patch.object(safe_installer, "scan_oem_driver_packages", return_value=[]), \
                  patch.object(safe_installer, "prepare_clean_nvidia_package", return_value=fake_setup), \
                  patch.object(safe_installer, "apply_nvidia_post_install_tweaks", return_value=["MSI-Modus aktiviert"]) as mock_tw, \
                  patch("treibwerk.core.safe_installer.subprocess.run", return_value=SimpleNamespace(returncode=0)) as mock_run:
@@ -379,6 +380,7 @@ class TestVendorDrivers(unittest.TestCase):
             with patch.object(safe_installer, "verify_vendor_installer_exe", return_value=(True, "OK")), \
                  patch.object(safe_installer, "is_admin", return_value=True), \
                  patch.object(safe_installer, "verify_post_install_health", return_value=(True, [])), \
+                 patch.object(safe_installer, "scan_oem_driver_packages", return_value=[]), \
                  patch.object(safe_installer, "extract_amd_package", return_value=pkg_dir), \
                  patch.object(safe_installer, "apply_amd_post_install_tweaks", return_value=["MSI-Modus für 1 AMD-GPU(s) aktiviert"]) as mock_tw, \
                  patch("treibwerk.core.safe_installer.subprocess.run", return_value=SimpleNamespace(returncode=0)) as mock_run:
@@ -401,6 +403,7 @@ class TestVendorDrivers(unittest.TestCase):
             with patch.object(safe_installer, "verify_vendor_installer_exe", return_value=(True, "OK")), \
                  patch.object(safe_installer, "is_admin", return_value=True), \
                  patch.object(safe_installer, "verify_post_install_health", return_value=(True, [])), \
+                 patch.object(safe_installer, "scan_oem_driver_packages", return_value=[]), \
                  patch.object(safe_installer, "extract_amd_package", return_value=pkg_dir), \
                  patch.object(safe_installer, "install_amd_driver_only_infs", return_value=(0, "pnputil OK")) as mock_inf, \
                  patch.object(safe_installer, "apply_amd_post_install_tweaks", return_value=[]):
@@ -425,6 +428,7 @@ class TestVendorDrivers(unittest.TestCase):
             with patch.object(safe_installer, "verify_vendor_installer_exe", return_value=(True, "OK")), \
                  patch.object(safe_installer, "is_admin", return_value=True), \
                  patch.object(safe_installer, "verify_post_install_health", return_value=(True, [])), \
+                 patch.object(safe_installer, "scan_oem_driver_packages", return_value=[]), \
                  patch.object(safe_installer, "apply_amd_post_install_tweaks", return_value=[]), \
                  patch("treibwerk.core.safe_installer.subprocess.run", return_value=SimpleNamespace(returncode=0)) as mock_web_run:
                 res_web = safe_installer.install_verified_vendor_exe(
@@ -454,6 +458,7 @@ class TestVendorDrivers(unittest.TestCase):
             with patch.object(safe_installer, "verify_vendor_installer_exe", return_value=(True, "OK")), \
                  patch.object(safe_installer, "is_admin", return_value=True), \
                  patch.object(safe_installer, "verify_post_install_health", return_value=(True, [])), \
+                 patch.object(safe_installer, "scan_oem_driver_packages", return_value=[]), \
                  patch.object(safe_installer, "apply_amd_post_install_tweaks", return_value=[]), \
                  patch("treibwerk.core.safe_installer.subprocess.run", return_value=SimpleNamespace(returncode=2)) as mock_chip_run:
                 res_chip_ok = safe_installer.install_verified_vendor_exe(

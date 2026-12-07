@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import re
 import sqlite3
 import threading
 from datetime import datetime
@@ -75,6 +76,17 @@ class AuditDatabase:
                 );
                 """
             )
+            existing_cols = {
+                str(r["name"]).lower()
+                for r in conn.execute("PRAGMA table_info(backups)").fetchall()
+            }
+            for col_name, col_def in (
+                ("replaced_by_infs", "TEXT DEFAULT '[]'"),
+                ("replaced_by_version", "TEXT DEFAULT ''"),
+                ("replaced_by_title", "TEXT DEFAULT ''"),
+            ):
+                if col_name.lower() not in existing_cols:
+                    conn.execute(f"ALTER TABLE backups ADD COLUMN {col_name} {col_def}")
 
     def log(
         self,
@@ -132,8 +144,9 @@ class AuditDatabase:
                     backup_id, created_at, backup_type, label, backup_path,
                     published_inf, original_inf, device_name, device_instance_id,
                     driver_version, provider, file_count, total_size_bytes,
-                    sha256_manifest, emergency_script_path, restored_at, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    sha256_manifest, emergency_script_path, restored_at, notes,
+                    replaced_by_infs, replaced_by_version, replaced_by_title
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry.backup_id,
@@ -153,6 +166,38 @@ class AuditDatabase:
                     entry.emergency_script_path,
                     entry.restored_at,
                     entry.notes,
+                    json.dumps(entry.replaced_by_infs, ensure_ascii=False),
+                    entry.replaced_by_version,
+                    entry.replaced_by_title,
+                ),
+            )
+
+    def update_backup_replacement(
+        self,
+        backup_id: str,
+        replaced_by_infs: list[str],
+        replaced_by_version: str = "",
+        replaced_by_title: str = "",
+    ) -> None:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in replaced_by_infs:
+            s = str(raw or "").strip().lower()
+            if re.fullmatch(r"oem\d+\.inf", s, re.IGNORECASE) and s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE backups
+                SET replaced_by_infs = ?, replaced_by_version = ?, replaced_by_title = ?
+                WHERE backup_id = ?
+                """,
+                (
+                    json.dumps(cleaned, ensure_ascii=False),
+                    str(replaced_by_version or "").strip(),
+                    str(replaced_by_title or "").strip(),
+                    backup_id,
                 ),
             )
 
@@ -183,6 +228,11 @@ class AuditDatabase:
                     manifest = {}
             except Exception:
                 manifest = {}
+            try:
+                repl_raw = json.loads(r["replaced_by_infs"] or "[]")
+                repl_infs = [str(x).strip() for x in repl_raw if str(x).strip()] if isinstance(repl_raw, list) else []
+            except Exception:
+                repl_infs = []
             out.append(
                 BackupEntry(
                     backup_id=r["backup_id"],
@@ -202,6 +252,9 @@ class AuditDatabase:
                     emergency_script_path=r["emergency_script_path"],
                     restored_at=r["restored_at"],
                     notes=r["notes"],
+                    replaced_by_infs=repl_infs,
+                    replaced_by_version=str(r["replaced_by_version"] or ""),
+                    replaced_by_title=str(r["replaced_by_title"] or ""),
                 )
             )
         return out

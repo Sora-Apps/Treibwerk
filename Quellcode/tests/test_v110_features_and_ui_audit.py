@@ -108,9 +108,12 @@ class TestV110FeaturesAndUiAudit(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[2]
         changelog_path = repo_root / "CHANGELOG.md"
         self.assertTrue(changelog_path.is_file())
-        section = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), APP_VERSION)
-        self.assertIn("Game Ready", section)
-        self.assertIn("CHANGELOG.md", section)
+        section_110 = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), "1.1.0")
+        self.assertIn("Game Ready", section_110)
+        self.assertIn("CHANGELOG.md", section_110)
+        section_cur = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), APP_VERSION)
+        self.assertTrue(section_cur.strip())
+        self.assertIn("Rollback", section_cur)
 
         rel = AppReleaseInfo(
             tag_name="v1.0.1",

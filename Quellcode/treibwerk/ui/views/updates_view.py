@@ -464,9 +464,9 @@ class UpdatesView(QWidget):
 
         self.tile_vault = _QuickTileFrame(
             "backup",
-            "Sicherung & Protokoll",
-            "Sicherungen, Export & Protokoll",
-            "Portabler Speicher im Datenordner",
+            "Treiber-Rollback & Sicherung",
+            "Vorherigen Treiber wiederherstellen",
+            "Kaputten Treiber entfernen · Protokoll",
         )
         self.tile_vault.clicked.connect(lambda: self.navigate_to.emit(3))
 

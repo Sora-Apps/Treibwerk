@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import os
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -62,6 +64,7 @@ _BACKUP_TYPE_DE: dict[str, str] = {
     "SINGLE_DRIVER": "Einzeltreiber",
     "FULL_SYSTEM": "Vollsicherung",
     "QUARANTINE": "Quarantäne",
+    "INBOX_FALLBACK": "Inbox-Rückfall",
 }
 
 
@@ -86,11 +89,17 @@ class BackupView(QWidget):
     request_export_html = pyqtSignal()
     request_export_json = pyqtSignal()
     request_filter_audit = pyqtSignal(str)
+    request_rollback_backup = pyqtSignal(object)   # BackupEntry
+    request_verify_backup = pyqtSignal(object)     # BackupEntry
+    request_delete_backup = pyqtSignal(object)     # BackupEntry
+    request_manual_backup = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._all_audit_events: list[AuditEvent] = []
         self._visible_audit_events: list[AuditEvent] = []
+        self._visible_backups: list[BackupEntry] = []
+        self._busy: bool = False
         self._theme_mode: str = "dark"
 
         root = QVBoxLayout(self)
@@ -154,7 +163,7 @@ class BackupView(QWidget):
 
         v_hdr = QHBoxLayout()
         v_hdr.setSpacing(10)
-        v_title = QLabel("Portabler Datenspeicher & letzte Sicherungen")
+        v_title = QLabel("Treiber-Rollback & Sicherungs-Tresor")
         v_title.setProperty("role", "section")
         v_hdr.addWidget(v_title)
 
@@ -163,6 +172,11 @@ class BackupView(QWidget):
         self.lbl_data_path.setProperty("role", "muted")
         self.lbl_data_path.setToolTip(data_root_str)
         v_hdr.addWidget(self.lbl_data_path, 1)
+
+        self.btn_manual_backup = QPushButton("Aktiven Treiber sichern...")
+        self.btn_manual_backup.setToolTip("Erstellt manuell eine SHA-256-verifizierte Sicherung eines installierten OEM-Treibers")
+        self.btn_manual_backup.clicked.connect(self.request_manual_backup.emit)
+        v_hdr.addWidget(self.btn_manual_backup)
 
         btn_open_data = QPushButton("Ordner öffnen")
         btn_open_data.clicked.connect(self._open_data_folder)
@@ -178,8 +192,10 @@ class BackupView(QWidget):
         self.lbl_backups_empty.setStyleSheet("padding: 18px;")
         v_lay.addWidget(self.lbl_backups_empty)
 
-        self.tbl_backups = QTableWidget(0, 4)
-        self.tbl_backups.setHorizontalHeaderLabels(["Zeitpunkt", "Typ", "OEM / Version", "Bezeichnung"])
+        self.tbl_backups = QTableWidget(0, 6)
+        self.tbl_backups.setHorizontalHeaderLabels(
+            ["Zeitpunkt", "Typ", "Vorheriger Treiber", "Ersetzt durch", "Bezeichnung", "Status"]
+        )
         self.tbl_backups.verticalHeader().setVisible(False)
         self.tbl_backups.setAlternatingRowColors(True)
         self.tbl_backups.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -188,16 +204,58 @@ class BackupView(QWidget):
         self.tbl_backups.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.tbl_backups.setWordWrap(False)
         bhdr = self.tbl_backups.horizontalHeader()
-        bhdr.setStretchLastSection(True)
+        bhdr.setStretchLastSection(False)
         bhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl_backups.setColumnWidth(0, 135)
+        self.tbl_backups.setColumnWidth(0, 128)
         bhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        self.tbl_backups.setColumnWidth(1, 115)
+        self.tbl_backups.setColumnWidth(1, 105)
         bhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.tbl_backups.setColumnWidth(2, 185)
-        bhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.tbl_backups.setColumnWidth(2, 165)
+        bhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.tbl_backups.setColumnWidth(3, 145)
+        bhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        bhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_backups.setColumnWidth(5, 108)
+        self.tbl_backups.itemSelectionChanged.connect(self._update_backup_action_state)
         self.tbl_backups.setVisible(False)
         v_lay.addWidget(self.tbl_backups, 1)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self.btn_rollback_backup = QPushButton("Treiber zurücksetzen")
+        self.btn_rollback_backup.setProperty("variant", "warning")
+        self.btn_rollback_backup.setEnabled(False)
+        self.btn_rollback_backup.setToolTip(
+            "Deinstalliert den fehlerhaften aktuellen Treiber und installiert den gesicherten vorherigen Treiber direkt wieder."
+        )
+        self.btn_rollback_backup.clicked.connect(self._emit_rollback_selected)
+        act_row.addWidget(self.btn_rollback_backup)
+
+        self.btn_verify_backup = QPushButton("SHA-256")
+        self.btn_verify_backup.setToolTip("Prüft die SHA-256-Integrität aller gesicherten Dateien")
+        self.btn_verify_backup.setEnabled(False)
+        self.btn_verify_backup.clicked.connect(self._emit_verify_selected)
+        act_row.addWidget(self.btn_verify_backup)
+
+        self.btn_open_backup_dir = QPushButton("Ordner")
+        self.btn_open_backup_dir.setToolTip("Öffnet den Sicherungsordner im Windows Explorer")
+        self.btn_open_backup_dir.setEnabled(False)
+        self.btn_open_backup_dir.clicked.connect(self._open_selected_backup_dir)
+        act_row.addWidget(self.btn_open_backup_dir)
+
+        self.btn_delete_backup = QPushButton("Löschen")
+        self.btn_delete_backup.setProperty("variant", "ghost")
+        self.btn_delete_backup.setEnabled(False)
+        self.btn_delete_backup.clicked.connect(self._emit_delete_selected)
+        act_row.addWidget(self.btn_delete_backup)
+
+        act_row.addStretch(1)
+        v_lay.addLayout(act_row)
+
+        self.lbl_backup_status = ElidedLabel("")
+        self.lbl_backup_status.setProperty("role", "muted")
+        self.lbl_backup_status.setVisible(False)
+        v_lay.addWidget(self.lbl_backup_status)
 
         t1_lay.addWidget(vault_card, 1)
         self.tabs.addTab(t1, "Export && Berichte")
@@ -232,6 +290,11 @@ class BackupView(QWidget):
             lambda _idx: self.request_filter_audit.emit(self.selected_audit_category())
         )
         aud_hdr.addWidget(self.cmb_cat)
+
+        self.btn_export_audit_csv = QPushButton("CSV exportieren")
+        self.btn_export_audit_csv.setToolTip("Exportiert die aktuell angezeigten Protokolleinträge als CSV-Datei")
+        self.btn_export_audit_csv.clicked.connect(self._export_audit_csv)
+        aud_hdr.addWidget(self.btn_export_audit_csv)
         t2_lay.addLayout(aud_hdr)
 
         self.tbl_audit = QTableWidget(0, 6)
@@ -323,20 +386,152 @@ class BackupView(QWidget):
         )
 
         recent = backups[:25]
+        self._visible_backups = list(recent)
         has_backups = len(recent) > 0
         self.lbl_backups_empty.setVisible(not has_backups)
         self.tbl_backups.setVisible(has_backups)
         self.tbl_backups.setRowCount(len(recent))
+        pal = get_palette(self._theme_mode)
         for r, entry in enumerate(recent):
             oem_ver = f"{entry.published_inf or '-'} · v{entry.driver_version or '-'}"
+            repl_parts: list[str] = []
+            if entry.replaced_by_infs:
+                repl_parts.append(", ".join(entry.replaced_by_infs))
+            if entry.replaced_by_version:
+                repl_parts.append(f"v{entry.replaced_by_version}")
+            repl_txt = " · ".join(repl_parts) if repl_parts else "-"
+
             ts_fmt = _format_timestamp_de(entry.created_at)
             typ_de = _BACKUP_TYPE_DE.get((entry.backup_type or "").upper(), "Sicherung")
-            self.tbl_backups.setItem(r, 0, QTableWidgetItem(ts_fmt))
-            self.tbl_backups.setItem(r, 1, QTableWidgetItem(typ_de))
-            self.tbl_backups.setItem(r, 2, QTableWidgetItem(oem_ver))
+
+            is_inbox_fb = (entry.backup_type or "").upper() == "INBOX_FALLBACK"
+            dir_exists = bool(entry.backup_path) and Path(entry.backup_path).is_dir()
+            if entry.restored_at:
+                status_txt = "Zurückgesetzt"
+                status_col = pal["ok"]
+            elif is_inbox_fb or dir_exists:
+                status_txt = "Bereit"
+                status_col = pal["cyan"]
+            else:
+                status_txt = "Ordner fehlt"
+                status_col = pal["danger"]
+
+            tip = format_tooltip([
+                entry.label,
+                f"Erstellt: {ts_fmt}",
+                f"Vorheriger Treiber: {oem_ver}",
+                f"Ersetzt durch: {repl_txt}",
+                f"Status: {status_txt}",
+            ])
+
+            it_ts = QTableWidgetItem(ts_fmt)
+            it_ts.setToolTip(tip)
+            it_typ = QTableWidgetItem(typ_de)
+            it_typ.setToolTip(tip)
+            it_prev = QTableWidgetItem(oem_ver)
+            it_prev.setToolTip(tip)
+            it_repl = QTableWidgetItem(repl_txt)
+            it_repl.setToolTip(tip)
             it_lbl = QTableWidgetItem(entry.label)
-            it_lbl.setToolTip(format_tooltip([entry.label, f"Erstellt: {ts_fmt}", f"Paket: {oem_ver}"]))
-            self.tbl_backups.setItem(r, 3, it_lbl)
+            it_lbl.setToolTip(tip)
+            it_stat = QTableWidgetItem(status_txt)
+            it_stat.setForeground(QColor(status_col))
+            f_b = it_stat.font()
+            f_b.setBold(True)
+            it_stat.setFont(f_b)
+            it_stat.setToolTip(tip)
+
+            self.tbl_backups.setItem(r, 0, it_ts)
+            self.tbl_backups.setItem(r, 1, it_typ)
+            self.tbl_backups.setItem(r, 2, it_prev)
+            self.tbl_backups.setItem(r, 3, it_repl)
+            self.tbl_backups.setItem(r, 4, it_lbl)
+            self.tbl_backups.setItem(r, 5, it_stat)
+
+        if has_backups and self.tbl_backups.currentRow() < 0:
+            self.tbl_backups.selectRow(0)
+        self._update_backup_action_state()
+
+    def selected_backup(self) -> Optional[BackupEntry]:
+        row = self.tbl_backups.currentRow()
+        if 0 <= row < len(self._visible_backups):
+            return self._visible_backups[row]
+        return None
+
+    def set_busy(self, busy: bool, msg: str = "") -> None:
+        self._busy = bool(busy)
+        self.btn_manual_backup.setEnabled(not self._busy)
+        if msg:
+            self.lbl_backup_status.setText(msg)
+            self.lbl_backup_status.setVisible(True)
+        elif not self._busy:
+            self.lbl_backup_status.setText("")
+            self.lbl_backup_status.setVisible(False)
+        self._update_backup_action_state()
+
+    def _update_backup_action_state(self) -> None:
+        entry = self.selected_backup()
+        has_sel = entry is not None and not self._busy
+        is_inbox_fb = bool(entry and (entry.backup_type or "").upper() == "INBOX_FALLBACK")
+        has_dir = bool(entry and entry.backup_path and Path(entry.backup_path).is_dir())
+        self.btn_rollback_backup.setEnabled(has_sel and (is_inbox_fb or has_dir))
+        self.btn_verify_backup.setEnabled(has_sel and not is_inbox_fb)
+        self.btn_open_backup_dir.setEnabled(has_sel and has_dir)
+        self.btn_delete_backup.setEnabled(has_sel)
+
+    def _emit_rollback_selected(self) -> None:
+        entry = self.selected_backup()
+        if entry is not None:
+            self.request_rollback_backup.emit(entry)
+
+    def _emit_verify_selected(self) -> None:
+        entry = self.selected_backup()
+        if entry is not None:
+            self.request_verify_backup.emit(entry)
+
+    def _emit_delete_selected(self) -> None:
+        entry = self.selected_backup()
+        if entry is not None:
+            self.request_delete_backup.emit(entry)
+
+    def _open_selected_backup_dir(self) -> None:
+        entry = self.selected_backup()
+        if entry is None or not entry.backup_path:
+            return
+        try:
+            os.startfile(entry.backup_path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Ordner öffnen fehlgeschlagen", f"Sicherungsordner konnte nicht geöffnet werden:\n{exc}")
+
+    def _export_audit_csv(self) -> None:
+        if not self._visible_audit_events:
+            QMessageBox.information(self, "CSV-Export", "Keine Protokolleinträge zum Exportieren vorhanden.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Sicherheitsprotokoll als CSV speichern",
+            str(get_data_root() / "reports" / "treibwerk_sicherheitsprotokoll.csv"),
+            "CSV-Dateien (*.csv);;Alle Dateien (*.*)",
+        )
+        if not path:
+            return
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.writer(fh, delimiter=";")
+                writer.writerow(["Zeitpunkt", "Kategorie", "Stufe", "Aktion", "Ziel", "Details"])
+                for ev in self._visible_audit_events:
+                    writer.writerow([
+                        _format_timestamp_de(ev.timestamp),
+                        _AUDIT_CAT_DE.get((ev.category or "").upper(), ev.category or "-"),
+                        _AUDIT_SEV_DE.get((ev.severity or "").upper(), ev.severity or "-"),
+                        ev.action,
+                        ev.target,
+                        ev.details,
+                    ])
+            QMessageBox.information(self, "CSV-Export abgeschlossen", f"Protokoll gespeichert unter:\n{path}")
+        except OSError as exc:
+            QMessageBox.warning(self, "CSV-Export fehlgeschlagen", f"Datei konnte nicht gespeichert werden:\n{exc}")
 
     def update_system_state(
         self,
