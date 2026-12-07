@@ -599,7 +599,7 @@ def spawn_uninstall_self_cleanup(
     *,
     pid_to_wait: int,
     purge_data: bool = False,
-) -> None:
+) -> subprocess.Popen:
     """Löscht Treibwerk.exe, _internal und ggf. den leeren Installationsordner nach Prozessende."""
     ps_script = _build_uninstall_cleanup_script(
         install_dir,
@@ -608,7 +608,7 @@ def spawn_uninstall_self_cleanup(
         purge_data=purge_data,
     )
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-    subprocess.Popen(
+    return subprocess.Popen(
         [
             _powershell_exe_path(),
             "-NoProfile",

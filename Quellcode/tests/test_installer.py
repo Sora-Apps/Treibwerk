@@ -337,8 +337,9 @@ class TestInstallerCoreAndUi(unittest.TestCase):
             (target / "Daten" / "tmp.txt").write_text("x", encoding="utf-8")
 
             proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+            cleanup_proc = None
             try:
-                spawn_uninstall_self_cleanup(
+                cleanup_proc = spawn_uninstall_self_cleanup(
                     target,
                     exe,
                     pid_to_wait=proc.pid,
@@ -347,10 +348,20 @@ class TestInstallerCoreAndUi(unittest.TestCase):
             finally:
                 proc.wait(timeout=5)
 
-            deadline = time.monotonic() + 12.0
-            while target.exists() and time.monotonic() < deadline:
-                time.sleep(0.15)
-            self.assertFalse(target.exists(), f"Installationsordner wurde nicht entfernt: {target}")
+            try:
+                deadline = time.monotonic() + 12.0
+                while target.exists() and time.monotonic() < deadline:
+                    time.sleep(0.15)
+                self.assertFalse(target.exists(), f"Installationsordner wurde nicht entfernt: {target}")
+            finally:
+                if cleanup_proc is not None:
+                    try:
+                        cleanup_proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        cleanup_proc.terminate()
+                        cleanup_proc.wait(timeout=5)
+            self.assertIsNotNone(cleanup_proc)
+            self.assertEqual(cleanup_proc.returncode, 0)
 
         # Fall 2: purge_data=False -> Treibwerk.exe & _internal weg, Daten\backups bleibt erhalten
         with tempfile.TemporaryDirectory() as tmp:
@@ -364,8 +375,9 @@ class TestInstallerCoreAndUi(unittest.TestCase):
             keep_file.write_text("backup", encoding="utf-8")
 
             proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+            cleanup_proc = None
             try:
-                spawn_uninstall_self_cleanup(
+                cleanup_proc = spawn_uninstall_self_cleanup(
                     target,
                     exe,
                     pid_to_wait=proc.pid,
@@ -374,12 +386,22 @@ class TestInstallerCoreAndUi(unittest.TestCase):
             finally:
                 proc.wait(timeout=5)
 
-            deadline = time.monotonic() + 12.0
-            while (exe.exists() or (target / "_internal").exists()) and time.monotonic() < deadline:
-                time.sleep(0.15)
-            self.assertFalse(exe.exists(), "Treibwerk.exe wurde nicht entfernt.")
-            self.assertFalse((target / "_internal").exists(), "_internal wurde nicht entfernt.")
-            self.assertTrue(keep_file.is_file(), "Daten\\backups\\keep.inf muss erhalten bleiben.")
+            try:
+                deadline = time.monotonic() + 12.0
+                while (exe.exists() or (target / "_internal").exists()) and time.monotonic() < deadline:
+                    time.sleep(0.15)
+                self.assertFalse(exe.exists(), "Treibwerk.exe wurde nicht entfernt.")
+                self.assertFalse((target / "_internal").exists(), "_internal wurde nicht entfernt.")
+                self.assertTrue(keep_file.is_file(), "Daten\\backups\\keep.inf muss erhalten bleiben.")
+            finally:
+                if cleanup_proc is not None:
+                    try:
+                        cleanup_proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        cleanup_proc.terminate()
+                        cleanup_proc.wait(timeout=5)
+            self.assertIsNotNone(cleanup_proc)
+            self.assertEqual(cleanup_proc.returncode, 0)
 
 
 def QThread_sleep_ms(ms: int) -> None:

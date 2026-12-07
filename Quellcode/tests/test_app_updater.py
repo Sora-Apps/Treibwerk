@@ -99,6 +99,12 @@ class TestAppUpdater(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_semver("latest")
 
+    def test_version_single_source_and_semver(self) -> None:
+        import treibwerk
+
+        self.assertEqual(treibwerk.__version__, APP_VERSION)
+        self.assertRegex(APP_VERSION, r"^\d+\.\d+\.\d+$")
+
     def test_parse_sha256_file_variants_and_fail_closed(self) -> None:
         digest = "a" * 64
         other = "b" * 64

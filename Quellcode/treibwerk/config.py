@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "Treibwerk"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 GITHUB_REPO = "Sora-Apps/Treibwerk"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
