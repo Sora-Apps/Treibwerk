@@ -1,0 +1,1542 @@
+"""Hauptfenster von Treibwerk — moderne Windows-11-Fluent-Oberfläche mit 4 klaren Bereichen."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from PyQt6.QtCore import QRect, QSize, Qt, QTimer
+from PyQt6.QtGui import QCloseEvent, QShowEvent
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from treibwerk.config import (
+    APP_NAME,
+    APP_VERSION,
+    get_data_root,
+    set_custom_backup_dir,
+    set_custom_staging_dir,
+)
+from treibwerk.core.amd_adrenalin import (
+    AmdAdrenalinOptions,
+    is_amd_chipset_candidate,
+    is_amd_web_installer,
+)
+from treibwerk.core.nvidia_cleanstall import NvidiaCleanstallOptions, inspect_nvidia_archive_components
+from treibwerk.core.backup_vault import export_network_drivers
+from treibwerk.core.game_components import (
+    GameComponentInfo,
+    detect_game_components,
+    find_incompatible_drivers,
+    flush_network_cache,
+    get_display_resolution_summary,
+    install_game_component,
+    install_local_inf_package,
+    open_windows_display_settings,
+    rescan_hardware_devices,
+    restart_audio_services,
+)
+from treibwerk.core.health_probe import get_cpu_name_fast, get_motherboard_name_fast, run_system_health_probe
+from treibwerk.core.report_exporter import export_html_report, export_json_report
+from treibwerk.core.safe_cleaner import assess_driverstore_cleanup, execute_safe_cleanup
+from treibwerk.core.safe_installer import (
+    InstallSessionResult,
+    install_downloaded_batch,
+    rollback_session,
+)
+from treibwerk.core.scanner import SystemInventory, scan_system_inventory
+from treibwerk.core.update_engine import (
+    deduplicate_and_select_newest_candidates,
+    download_and_verify_batch,
+    is_microsoft_nvidia_or_amd_driver,
+    search_all_devices_catalog_updates,
+    search_wua_driver_updates,
+)
+from treibwerk.core.vendor_drivers import (
+    _get_installed_amd_software_versions,
+    detect_amd_adrenalin_profile,
+    resolve_amd_direct_package,
+    search_amd_direct_updates,
+    search_intel_direct_updates,
+    search_nvidia_direct_updates,
+)
+from treibwerk.models import (
+    BackupEntry,
+    CleanupAssessment,
+    CleanupSafetyState,
+    PreFlightReport,
+    QueuedDriverDownload,
+    SystemHealthReport,
+    TransferProgress,
+    UpdateCandidate,
+)
+from treibwerk.ui.dialogs import AmdDirectCenterDialog, AmdInstallModeDialog, NvidiaInstallModeDialog
+from treibwerk.ui.settings_dialog import SettingsDialog, load_app_settings
+from treibwerk.ui.theme import apply_windows_titlebar_theme, build_stylesheet, create_app_icon, create_nav_icon
+from treibwerk.ui.views.backup_view import BackupView
+from treibwerk.ui.views.cleaner_view import CleanerView
+from treibwerk.ui.views.tools_view import ToolsView
+from treibwerk.ui.views.updates_view import UpdatesView
+from treibwerk.ui.workers import BackgroundWorker
+from treibwerk.utils.audit_db import AuditDatabase
+from treibwerk.utils.win_process import is_admin, relaunch_as_admin
+
+
+_ORPHAN_WORKERS: list[BackgroundWorker] = []
+
+
+class MainWindow(QMainWindow):
+    """Modernes 4-Bereiche-Hauptfenster von Treibwerk."""
+
+    def __init__(self, auto_scan: bool = False, audit_db: Optional[AuditDatabase] = None) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} — WHQL-Treibermanager")
+        self.setWindowIcon(create_app_icon(128))
+        self.resize(1040, 660)
+        self.setMinimumSize(880, 580)
+
+        self.audit_db = audit_db if audit_db is not None else AuditDatabase()
+        self.app_settings = load_app_settings(self.audit_db)
+        self.theme_mode = self.app_settings.get("theme_mode", "dark")
+        if self.theme_mode not in ("dark", "light"):
+            self.theme_mode = "dark"
+        self.inventory: Optional[SystemInventory] = None
+        self.health: Optional[SystemHealthReport] = None
+        self.updates: list[UpdateCandidate] = []
+        self.queued_downloads: list[QueuedDriverDownload] = []
+        self.assessments: list[CleanupAssessment] = []
+        self.last_preflight: Optional[PreFlightReport] = None
+        self._workers: list[BackgroundWorker] = []
+        self._scan_cancelled: bool = False
+        self._scan_token: int = 0
+        self._transfer_busy: bool = False
+        self._cleanup_busy: bool = False
+        self._component_install_busy: set[str] = set()
+        self._closing: bool = False
+
+        self._build_ui()
+        self.apply_theme(self.theme_mode, persist=False)
+        self._apply_app_settings(self.app_settings)
+        self._restore_window_geometry()
+        self._connect_signals()
+        self._refresh_vault_and_audit()
+        self._refresh_tools_state()
+
+        # Standardmäßig auto_scan=False: kein automatischer Scan beim Start!
+        if auto_scan:
+            QTimer.singleShot(250, lambda: self.start_full_system_scan(bool(self.app_settings.get("deep_scan_all_devices", True))))
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_lay = QHBoxLayout(central)
+        main_lay.setContentsMargins(0, 0, 0, 0)
+        main_lay.setSpacing(0)
+
+        # --- Moderne Windows-11-Fluent-Seitenleiste (212 px) ---
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(212)
+        sb_lay = QVBoxLayout(sidebar)
+        sb_lay.setContentsMargins(0, 14, 0, 12)
+        sb_lay.setSpacing(8)
+
+        brand_row = QWidget()
+        br_lay = QHBoxLayout(brand_row)
+        br_lay.setContentsMargins(16, 2, 14, 6)
+        br_lay.setSpacing(10)
+
+        lbl_logo = QLabel()
+        lbl_logo.setFixedSize(32, 32)
+        lbl_logo.setPixmap(create_app_icon(32).pixmap(32, 32))
+        br_lay.addWidget(lbl_logo)
+
+        brand_txt = QVBoxLayout()
+        brand_txt.setSpacing(0)
+        lbl_brand = QLabel(APP_NAME)
+        lbl_brand.setStyleSheet("font-size: 14px; font-weight: 700;")
+        brand_txt.addWidget(lbl_brand)
+        lbl_sub = QLabel(f"WHQL Treibermanager · v{APP_VERSION}")
+        lbl_sub.setProperty("role", "muted")
+        lbl_sub.setStyleSheet("font-size: 10px;")
+        brand_txt.addWidget(lbl_sub)
+        br_lay.addLayout(brand_txt, 1)
+        sb_lay.addWidget(brand_row)
+
+        div_top = QFrame()
+        div_top.setObjectName("SidebarDivider")
+        sb_lay.addWidget(div_top)
+
+        self.nav_list = QListWidget()
+        self.nav_list.setObjectName("NavList")
+        self.nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.nav_list.setFixedHeight(196)
+        self._nav_tiles: list[tuple[str, QLabel, QLabel, QLabel]] = []
+        nav_defs = (
+            ("update", "Updates"),
+            ("clean", "Bereinigung"),
+            ("tools", "Werkzeuge"),
+            ("log", "Protokoll"),
+        )
+        for idx, (kind, title) in enumerate(nav_defs):
+            item = QListWidgetItem()
+            item.setSizeHint(QSize(192, 42))
+            self.nav_list.addItem(item)
+
+            tile = QWidget()
+            t_lay = QHBoxLayout(tile)
+            t_lay.setContentsMargins(14, 6, 12, 6)
+            t_lay.setSpacing(10)
+
+            ic_lbl = QLabel()
+            ic_lbl.setFixedSize(20, 20)
+            ic_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ic_lbl.setPixmap(create_nav_icon(kind, active=(idx == 0), size=20, dark_mode=(self.theme_mode != "light")).pixmap(20, 20))
+            t_lay.addWidget(ic_lbl)
+
+            txt_lbl = QLabel(title)
+            txt_lbl.setStyleSheet(
+                "font-size: 13px; font-weight: 700;"
+                if idx == 0
+                else "font-size: 13px; font-weight: 600;"
+            )
+            t_lay.addWidget(txt_lbl)
+            t_lay.addStretch(1)
+
+            cnt_lbl = QLabel("")
+            cnt_lbl.setProperty("badge", "nav_count")
+            cnt_lbl.setVisible(False)
+            t_lay.addWidget(cnt_lbl)
+
+            self.nav_list.setItemWidget(item, tile)
+            self._nav_tiles.append((kind, ic_lbl, txt_lbl, cnt_lbl))
+
+        self.nav_list.setCurrentRow(0)
+        sb_lay.addWidget(self.nav_list)
+        sb_lay.addStretch(1)
+
+        div_bot = QFrame()
+        div_bot.setObjectName("SidebarDivider")
+        sb_lay.addWidget(div_bot)
+
+        bot_box = QWidget()
+        bot_lay = QVBoxLayout(bot_box)
+        bot_lay.setContentsMargins(10, 4, 10, 0)
+        bot_lay.setSpacing(4)
+
+        if not is_admin():
+            btn_uac = QPushButton("Als Admin starten")
+            btn_uac.setProperty("variant", "warning")
+            btn_uac.setToolTip("Als Administrator neu starten")
+            btn_uac.clicked.connect(self._relaunch_elevated)
+            bot_lay.addWidget(btn_uac)
+
+        self.btn_settings = QPushButton("Einstellungen")
+        self.btn_settings.setProperty("variant", "sidebar_util")
+        self.btn_settings.setIconSize(QSize(16, 16))
+        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_settings.clicked.connect(self.open_settings_dialog)
+        bot_lay.addWidget(self.btn_settings)
+        sb_lay.addWidget(bot_box)
+
+        self.cmb_theme = QComboBox()
+        self.cmb_theme.addItem("Dunkel", "dark")
+        self.cmb_theme.addItem("Hell", "light")
+        self.cmb_theme.setCurrentIndex(1 if self.theme_mode == "light" else 0)
+        self.cmb_theme.currentIndexChanged.connect(self._on_theme_combo_changed)
+        self.cmb_theme.setVisible(False)
+        sb_lay.addWidget(self.cmb_theme)
+
+        main_lay.addWidget(sidebar)
+
+        # --- Inhaltsbereich (4 direkte Hauptansichten) ---
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(0)
+
+        self.stack = QStackedWidget()
+        self.updates_view = UpdatesView()
+        self.cleaner_view = CleanerView()
+        self.tools_view = ToolsView()
+        self.backup_view = BackupView()
+
+        for v in (
+            self.updates_view,
+            self.cleaner_view,
+            self.tools_view,
+            self.backup_view,
+        ):
+            self.stack.addWidget(v)
+        right_col.addWidget(self.stack, 1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setFixedHeight(3)
+        self.progress_bar.setTextVisible(False)
+        right_col.addWidget(self.progress_bar)
+
+        main_lay.addLayout(right_col, 1)
+
+        # --- Statusleiste (ausgeblendet für aufgeräumten Vollbild-Inhalt) ---
+        sb = self.statusBar()
+        self.lbl_status_msg = QLabel("Bereit — kein automatischer Scan beim Start.")
+        sb.addWidget(self.lbl_status_msg, 1)
+        sb.setVisible(False)
+
+    def _connect_signals(self) -> None:
+        self.nav_list.currentRowChanged.connect(self._on_nav_row_changed)
+        self.nav_list.itemClicked.connect(self._on_nav_item_clicked)
+
+        # 0: Prüfen / Aktualisieren
+        self.updates_view.request_unified_scan.connect(self.start_full_system_scan)
+        self.updates_view.request_cancel_scan.connect(self._cancel_active_scan)
+        self.updates_view.request_batch_download.connect(self.start_batch_download_and_verify)
+        self.updates_view.request_install_queued.connect(self.start_install_queued_downloads)
+        self.updates_view.request_open_preflight_for_item.connect(self._open_preflight_report)
+        self.updates_view.request_ignore_candidate.connect(self._ignore_update_candidate)
+        self.updates_view.request_install_game_component.connect(self._start_install_game_component)
+        self.updates_view.request_open_sysinfo.connect(self._open_sysinfo_page)
+        self.updates_view.request_open_cleaner.connect(self.open_cleaner_page)
+        self.updates_view.navigate_to.connect(self._go_to_page)
+
+        # 1: Sichere Bereinigung
+        self.cleaner_view.request_execute_cleanup.connect(self.run_cleanup_confirmed)
+
+        # 2: Tools & Spielkomponenten
+        self.tools_view.request_refresh_components.connect(self._refresh_tools_state)
+        self.tools_view.request_install_component.connect(self._start_install_game_component)
+        self.tools_view.request_rescan_hardware.connect(self._run_rescan_hardware)
+        self.tools_view.request_restart_audio.connect(self._run_restart_audio)
+        self.tools_view.request_flush_network.connect(self._run_flush_network)
+        self.tools_view.request_fix_resolution.connect(self._run_fix_resolution)
+        self.tools_view.request_export_network.connect(self.start_export_network_drivers)
+        self.tools_view.request_install_local_inf.connect(self._run_install_local_inf)
+        self.tools_view.request_export_html.connect(self.export_system_html_report)
+        self.tools_view.request_export_json.connect(self.export_system_json_report)
+        self.tools_view.request_unignore_update.connect(self._unignore_update_key)
+        self.tools_view.request_clear_ignored.connect(self._clear_ignored_updates)
+        self.tools_view.navigate_to.connect(self._go_to_page)
+
+        # 3: Export & Protokoll
+        self.backup_view.request_export_network.connect(self.start_export_network_drivers)
+        self.backup_view.request_export_html.connect(self.export_system_html_report)
+        self.backup_view.request_export_json.connect(self.export_system_json_report)
+        self.backup_view.request_filter_audit.connect(self._refresh_audit_log)
+
+    def set_nav_badge(self, idx: int, text: str = "", alert: bool = False) -> None:
+        if 0 <= idx < len(self._nav_tiles):
+            cnt_lbl = self._nav_tiles[idx][3]
+            clean_txt = str(text or "").strip()
+            if clean_txt:
+                cnt_lbl.setText(clean_txt)
+                cnt_lbl.setProperty("badge", "nav_count_alert" if alert else "nav_count")
+                cnt_lbl.style().unpolish(cnt_lbl)
+                cnt_lbl.style().polish(cnt_lbl)
+                cnt_lbl.setVisible(True)
+            else:
+                cnt_lbl.setText("")
+                cnt_lbl.setVisible(False)
+
+    def _on_nav_row_changed(self, row: int) -> None:
+        if 0 <= row < self.stack.count():
+            self.stack.setCurrentIndex(row)
+        dark = self.theme_mode != "light"
+        active_col = "#2563EB" if not dark else "#F1F5F9"
+        for idx, (kind, ic_lbl, txt_lbl, _cnt_lbl) in enumerate(self._nav_tiles):
+            is_act = idx == row
+            ic_lbl.setPixmap(create_nav_icon(kind, active=is_act, size=20, dark_mode=dark).pixmap(20, 20))
+            if is_act:
+                txt_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {active_col};")
+            else:
+                txt_lbl.setStyleSheet("font-size: 13px; font-weight: 600;")
+
+    def _go_to_page(self, idx: int) -> None:
+        if 0 <= idx < self.nav_list.count():
+            self.nav_list.setCurrentRow(idx)
+
+    def _on_nav_item_clicked(self, item: QListWidgetItem) -> None:
+        if self.nav_list.row(item) == 2:
+            self.tools_view.open_subpage(0)
+
+    def open_cleaner_page(self) -> None:
+        self._go_to_page(1)
+
+    def _open_sysinfo_page(self) -> None:
+        self._go_to_page(2)
+        self.tools_view.open_subpage(5)
+
+    def open_settings_dialog(self) -> None:
+        dlg = SettingsDialog(self.audit_db, parent=self)
+        res = dlg.exec()
+        if getattr(dlg, "restart_for_update", False):
+            QTimer.singleShot(0, self.close)
+            return
+        if res:
+            self.app_settings = load_app_settings(self.audit_db)
+            self._apply_app_settings(self.app_settings)
+            self._refresh_tools_state()
+
+    def _apply_app_settings(self, cfg: dict) -> None:
+        set_custom_staging_dir(str(cfg.get("download_dir", "")))
+        set_custom_backup_dir(str(cfg.get("backup_dir", "")))
+
+        t_mode = str(cfg.get("theme_mode", self.theme_mode))
+        if t_mode in ("dark", "light") and t_mode != self.theme_mode:
+            self.apply_theme(t_mode, persist=False)
+
+        if not bool(cfg.get("remember_window", True)):
+            self.audit_db.set_setting("window_geometry", "")
+
+        self.updates_view.chk_include_other_wua.setChecked(bool(cfg.get("deep_scan_all_devices", True)))
+        self.updates_view.chk_restore_point.setChecked(bool(cfg.get("create_restore_point", True)))
+        self.updates_view.chk_backup_driver.setChecked(bool(cfg.get("auto_backup_before_install", True)))
+        self.updates_view.chk_auto_install_after.setChecked(bool(cfg.get("auto_install_after_download", True)))
+
+    def _restore_window_geometry(self) -> None:
+        if not bool(self.app_settings.get("remember_window", True)):
+            return
+        raw = self.audit_db.get_setting("window_geometry", "")
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return
+            w = int(data.get("w", 1040))
+            h = int(data.get("h", 660))
+            if w < 880 or h < 580:
+                return
+            self.resize(w, h)
+            x = data.get("x")
+            y = data.get("y")
+            if isinstance(x, int) and isinstance(y, int):
+                target = QRect(x, y, w, h)
+                screens = QApplication.screens()
+                if any(s.availableGeometry().intersects(target) for s in screens):
+                    self.move(x, y)
+            if bool(data.get("maximized", False)):
+                self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+        except Exception:
+            pass
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        apply_windows_titlebar_theme(self, self.theme_mode)
+
+    @staticmethod
+    def _first_error_line(err: str) -> str:
+        return next((ln.strip() for ln in (err or "").splitlines() if ln.strip()), "Unbekannter Fehler")
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._transfer_busy or self._cleanup_busy:
+            reply = QMessageBox.question(
+                self,
+                "Vorgang läuft noch",
+                "Ein Treiber-Download, eine Installation oder eine Bereinigung läuft noch.\n"
+                "Möchten Sie Treibwerk wirklich schließen?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
+        self._closing = True
+        self._scan_cancelled = True
+        self._scan_token += 1
+        for w in list(self._workers):
+            for sig_name in ("finished_ok", "failed", "progress", "transfer"):
+                try:
+                    getattr(w, sig_name).disconnect()
+                except Exception:
+                    pass
+            try:
+                w.blockSignals(True)
+            except Exception:
+                pass
+            if w.isRunning():
+                w.wait(3000)
+            if w.isRunning():
+                # Verhindert Qt-Abbruch (~QThread bei laufendem Thread) beim Schließen
+                _ORPHAN_WORKERS.append(w)
+                try:
+                    w.setParent(None)
+                except Exception:
+                    pass
+                w.blockSignals(False)
+                w.finished.connect(
+                    lambda wk=w: _ORPHAN_WORKERS.remove(wk) if wk in _ORPHAN_WORKERS else None
+                )
+            if w in self._workers:
+                self._workers.remove(w)
+
+        if bool(self.app_settings.get("remember_window", True)) and self.isVisible():
+            try:
+                geom = self.normalGeometry() if self.isMaximized() else self.geometry()
+                payload = {
+                    "x": geom.x(),
+                    "y": geom.y(),
+                    "w": geom.width(),
+                    "h": geom.height(),
+                    "maximized": self.isMaximized(),
+                }
+                self.audit_db.set_setting("window_geometry", json.dumps(payload))
+            except Exception:
+                pass
+        super().closeEvent(event)
+
+    def _on_theme_combo_changed(self, _index: int) -> None:
+        mode = str(self.cmb_theme.currentData() or "dark")
+        self.apply_theme(mode, persist=True)
+
+    def apply_theme(self, mode: str, persist: bool = True) -> None:
+        self.theme_mode = "light" if mode == "light" else "dark"
+        dark = self.theme_mode != "light"
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(build_stylesheet(self.theme_mode))
+        self.cmb_theme.blockSignals(True)
+        self.cmb_theme.setCurrentIndex(1 if self.theme_mode == "light" else 0)
+        self.cmb_theme.blockSignals(False)
+        self.btn_settings.setIcon(create_nav_icon("settings", active=False, size=16, dark_mode=dark))
+        self._on_nav_row_changed(self.nav_list.currentRow())
+        self.tools_view.set_theme_mode(self.theme_mode)
+        self.updates_view.set_theme_mode(self.theme_mode)
+        self.cleaner_view.set_theme_mode(self.theme_mode)
+        self.backup_view.set_theme_mode(self.theme_mode)
+        apply_windows_titlebar_theme(self, self.theme_mode)
+        if persist:
+            self.audit_db.set_setting("theme_mode", self.theme_mode)
+
+    def _relaunch_elevated(self) -> None:
+        if relaunch_as_admin():
+            self.close()
+        else:
+            QMessageBox.warning(self, "UAC abgebrochen", "Administrator-Start wurde abgebrochen.")
+
+    def _run_bg(
+        self,
+        fn: Callable[..., Any],
+        on_ok: Callable[[Any], None],
+        *args: Any,
+        pass_progress: bool = True,
+        pass_transfer: bool = False,
+        on_transfer: Optional[Callable[[TransferProgress], None]] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+        status_start: str = "Arbeite...",
+        on_err: Optional[Callable[[str], None]] = None,
+        **kwargs: Any,
+    ) -> BackgroundWorker:
+        self.lbl_status_msg.setText(status_start)
+        self.progress_bar.setVisible(True)
+
+        w = BackgroundWorker(
+            fn,
+            *args,
+            pass_progress=pass_progress,
+            pass_transfer=pass_transfer,
+            **kwargs,
+        )
+        self._workers.append(w)
+
+        def _cleanup() -> None:
+            if w in self._workers:
+                self._workers.remove(w)
+            if not self._closing and not self._workers:
+                self.progress_bar.setVisible(False)
+            w.deleteLater()
+
+        def _ok(res: Any) -> None:
+            if self._closing:
+                return
+            on_ok(res)
+
+        def _fail(err: str) -> None:
+            if self._closing:
+                return
+            self.lbl_status_msg.setText("Fehler aufgetreten.")
+            if on_err:
+                on_err(err)
+            else:
+                QMessageBox.critical(self, "Fehler", self._first_error_line(err))
+
+        def _on_prog(msg: str) -> None:
+            if self._closing:
+                return
+            if on_progress is not None:
+                on_progress(msg)
+            else:
+                self.lbl_status_msg.setText(msg)
+
+        def _on_tf(tp: TransferProgress) -> None:
+            if self._closing:
+                return
+            if on_transfer is not None:
+                on_transfer(tp)
+
+        w.progress.connect(_on_prog)
+        if on_transfer is not None:
+            w.transfer.connect(_on_tf)
+        w.finished_ok.connect(_ok)
+        w.failed.connect(_fail)
+        w.finished.connect(_cleanup)
+        w.start()
+        return w
+
+    def _refresh_vault_and_audit(self) -> None:
+        all_backups = self.audit_db.get_backups()
+        all_events = self.audit_db.get_audit_events(limit=250, category="ALLE")
+        last_ts = all_events[0].timestamp if all_events else ""
+        self.backup_view.update_overview(all_backups, len(all_events), last_ts)
+        self._update_cockpit_and_nav_badges(len(all_backups), len(all_events))
+        self._refresh_audit_log(self.backup_view.selected_audit_category())
+
+    def _update_cockpit_and_nav_badges(self, backups_cnt: Optional[int] = None, audit_cnt: Optional[int] = None) -> None:
+        if backups_cnt is None:
+            backups_cnt = len(self.audit_db.get_backups())
+        if audit_cnt is None:
+            audit_cnt = len(self.audit_db.get_audit_events(limit=250, category="ALLE"))
+
+        upd_cnt = len(self.updates)
+        self.set_nav_badge(0, str(upd_cnt) if upd_cnt > 0 else "", alert=True)
+
+        rec_clean = [
+            a for a in self.assessments
+            if a.eligible_for_cleanup
+            and not a.hard_locked
+            and a.safety_state in (
+                CleanupSafetyState.SAFE_SUPERSEDED,
+                CleanupSafetyState.SAFE_ORPHANED,
+                CleanupSafetyState.CLEANABLE_DISCONNECTED,
+            )
+        ]
+        reclaim_bytes = sum(a.package.size_bytes for a in rec_clean)
+        self.set_nav_badge(1, str(len(rec_clean)) if rec_clean else "", alert=False)
+        self.updates_view.update_cockpit_counts(
+            backups_cnt=backups_cnt,
+            audit_cnt=audit_cnt,
+            cleanable_cnt=len(rec_clean),
+            reclaim_bytes=reclaim_bytes,
+            has_assessments=bool(self.assessments),
+        )
+
+    def _refresh_audit_log(self, category: Optional[str] = None) -> None:
+        cat = category if category is not None else self.backup_view.selected_audit_category()
+        events = self.audit_db.get_audit_events(limit=250, category=cat)
+        self.backup_view.set_audit_events(events)
+        if category is None:
+            all_backups = self.audit_db.get_backups()
+            all_events = events if cat == "ALLE" else self.audit_db.get_audit_events(limit=250, category="ALLE")
+            last_ts = all_events[0].timestamp if all_events else ""
+            self.backup_view.update_overview(all_backups, len(all_events), last_ts)
+            self._update_cockpit_and_nav_badges(len(all_backups), len(all_events))
+
+    def _refresh_tools_state(self) -> None:
+        # Rein lokaler Registry-/DLL-Check (< 20 ms, kein Netzwerk, kein Auto-Scan)
+        comps = detect_game_components()
+        self.tools_view.set_components(comps)
+        self.updates_view.set_game_components(comps)
+        self.tools_view.set_ignored_updates(self.audit_db.get_ignored_updates())
+        if self.health is not None:
+            self.tools_view.set_problem_devices(self.health.problem_devices)
+        if self.inventory is not None:
+            self.tools_view.set_incompatible_drivers(find_incompatible_drivers(self.inventory))
+            self.tools_view.set_system_info(self.inventory, self.health, self.assessments)
+
+    def _ignore_update_candidate(self, cand: UpdateCandidate) -> None:
+        key = cand.device_instance_id or cand.update_id
+        self.audit_db.ignore_update(
+            key,
+            device_name=cand.device_name or cand.title,
+            driver_class=cand.driver_class,
+            version=cand.new_version,
+        )
+        self.updates = [u for u in self.updates if (u.device_instance_id or u.update_id) != key]
+        self.queued_downloads = [
+            q for q in self.queued_downloads
+            if (q.candidate.device_instance_id or q.candidate.update_id) != key
+        ]
+        self._apply_scan_lists_to_views()
+        self.updates_view.set_queued_downloads(self.queued_downloads)
+        self._refresh_tools_state()
+        self.audit_db.log("SYSTEM", "Update ignoriert", cand.device_name or cand.title, f"Schlüssel: {key}", "INFO")
+        self._refresh_audit_log()
+
+    def _unignore_update_key(self, key: str) -> None:
+        self.audit_db.unignore_update(key)
+        self._refresh_tools_state()
+        self.lbl_status_msg.setText("Treiber aus Ignorier-Liste entfernt — erscheint beim nächsten Scan wieder.")
+
+    def _clear_ignored_updates(self) -> None:
+        self.audit_db.clear_ignored_updates()
+        self._refresh_tools_state()
+        self.lbl_status_msg.setText("Alle ignorierten Treiber wiederhergestellt.")
+
+    def _start_install_game_component(self, comp: GameComponentInfo) -> None:
+        if self._component_install_busy:
+            QMessageBox.information(
+                self,
+                "Installation läuft bereits",
+                "Eine Spielkomponenten-Installation wird bereits ausgeführt. Bitte kurz warten.",
+            )
+            return
+        self._component_install_busy.add(comp.component_id)
+
+        def _done(res) -> None:
+            self._component_install_busy.discard(comp.component_id)
+            ok, msg = res
+            self._refresh_tools_state()
+            self._refresh_audit_log()
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Spielkomponente", msg)
+
+        def _err(err: str) -> None:
+            self._component_install_busy.discard(comp.component_id)
+            QMessageBox.critical(self, "Fehler", self._first_error_line(err))
+
+        self._run_bg(
+            install_game_component,
+            _done,
+            comp,
+            audit_db=self.audit_db,
+            status_start=f"Installiere '{comp.name}'...",
+            on_err=_err,
+        )
+
+    def _run_rescan_hardware(self) -> None:
+        def _done(res) -> None:
+            ok, msg = res
+            self._refresh_audit_log()
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Hardware neu scannen", msg)
+
+        self._run_bg(
+            rescan_hardware_devices,
+            _done,
+            audit_db=self.audit_db,
+            pass_progress=False,
+            status_start="Scanne Plug & Play-Hardware neu...",
+        )
+
+    def _run_restart_audio(self) -> None:
+        def _done(res) -> None:
+            ok, msg = res
+            self._refresh_audit_log()
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Audiodienst", msg)
+
+        self._run_bg(
+            restart_audio_services,
+            _done,
+            audit_db=self.audit_db,
+            pass_progress=False,
+            status_start="Starte Windows-Audiodienst neu...",
+        )
+
+    def _run_flush_network(self) -> None:
+        def _done(res) -> None:
+            ok, msg = res
+            self._refresh_audit_log()
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Netzwerk-Cache", msg)
+
+        self._run_bg(
+            flush_network_cache,
+            _done,
+            audit_db=self.audit_db,
+            pass_progress=False,
+            status_start="Leere Windows-DNS-Cache...",
+        )
+
+    def _run_fix_resolution(self) -> None:
+        summary = get_display_resolution_summary()
+        reply = QMessageBox.question(
+            self,
+            "Bildauflösung & Skalierung prüfen",
+            f"{summary}\n\nMöchten Sie die Windows-Anzeigeeinstellungen öffnen, um Auflösung oder Skalierung anzupassen?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            ok, msg = open_windows_display_settings()
+            if not ok:
+                QMessageBox.warning(self, "Anzeigeeinstellungen", msg)
+
+    def _run_install_local_inf(self, inf_path: str) -> None:
+        def _done(res) -> None:
+            ok, msg = res
+            self._refresh_audit_log()
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Offline-Treiberpaket", msg)
+
+        self._run_bg(
+            install_local_inf_package,
+            _done,
+            Path(inf_path),
+            audit_db=self.audit_db,
+            pass_progress=False,
+            status_start=f"Installiere '{Path(inf_path).name}'...",
+        )
+
+    def _apply_scan_lists_to_views(self) -> None:
+        outdated_ids = {u.device_instance_id.upper() for u in self.updates if u.device_instance_id}
+        uptodate_devs = []
+        disconnected_devs = []
+        if self.inventory is not None:
+            uptodate_devs = [
+                d for d in self.inventory.connected_devices
+                if not d.instance_id or d.instance_id.upper() not in outdated_ids
+            ]
+            disconnected_devs = list(self.inventory.disconnected_devices)
+        upd_msg = (
+            f"{len(self.updates)} WHQL-Update(s) gefunden — „Jetzt aktualisieren“ lädt alle herunter, "
+            "prüft die WHQL-Signatur und installiert direkt mit Backup & Wiederherstellungspunkt."
+            if self.updates
+            else "Alle geprüften Gerätetreiber sind auf dem aktuellen WHQL-Stand."
+        )
+        self.updates_view.set_candidates(self.updates, upd_msg)
+        self.updates_view.set_disconnected_devices(disconnected_devs)
+        self.updates_view.set_uptodate_devices(uptodate_devs)
+        self._update_cockpit_and_nav_badges()
+
+    def _cancel_active_scan(self) -> None:
+        self._scan_cancelled = True
+        self._scan_token += 1
+        self.updates_view.set_busy(False, "Scan durch Benutzer angehalten.", mode="scan")
+        self.lbl_status_msg.setText("Scan angehalten.")
+
+    # ======================================================================
+    # 1. VEREINTER DEEP-SCAN: HARDWARE + NVIDIA/AMD DIREKT + ALLE GERÄTE (WHQL-KATALOG + WUA)
+    # ======================================================================
+    def start_full_system_scan(self, include_other_wua: bool = True) -> None:
+        if self._transfer_busy:
+            return
+        self._scan_cancelled = False
+        self._scan_token += 1
+        my_token = self._scan_token
+        self.updates_view.set_busy(True, "Initialisiere Hardware- & Treiberscan...", mode="scan")
+        self.updates_view.set_scan_progress(5, "Lese PnP-Geräte & DriverStore...")
+        ignored_keys = self.audit_db.get_ignored_keys()
+
+        def _job(progress_cb=None):
+            def _step(pct: int, text: str) -> None:
+                if progress_cb and my_token == self._scan_token:
+                    progress_cb(f"__PCT__{pct}|{text}")
+
+            _step(15, "Scanne Geräte, DriverStore & Kerneldienste parallel...")
+            inv = scan_system_inventory(progress_cb=progress_cb)
+            if my_token != self._scan_token:
+                return None
+            assessments = assess_driverstore_cleanup(inv)
+            mb_fast = get_motherboard_name_fast()
+            cpu_fast = get_cpu_name_fast()
+
+            _step(35, "Prüfe Systemgesundheit & suche Updates parallel...")
+            found: list[UpdateCandidate] = []
+            seen: set[str] = set()
+            seen_inst: set[str] = set()
+
+            def _add_cand(c: UpdateCandidate) -> None:
+                ign_k = (c.device_instance_id or c.update_id).strip().lower()
+                if ign_k in ignored_keys or c.update_id.strip().lower() in ignored_keys:
+                    return
+                if c.update_id in seen:
+                    return
+                if c.device_instance_id and c.device_instance_id.upper() in seen_inst:
+                    return
+                seen.add(c.update_id)
+                if c.device_instance_id:
+                    seen_inst.add(c.device_instance_id.upper())
+                found.append(c)
+
+            health = None
+            nv_cands: list[UpdateCandidate] = []
+            amd_cands: list[UpdateCandidate] = []
+            intel_cands: list[UpdateCandidate] = []
+            cat_cands: list[UpdateCandidate] = []
+            wua_cands: list[UpdateCandidate] = []
+
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+            try:
+                f_health = pool.submit(run_system_health_probe, inv)
+                f_nv = pool.submit(search_nvidia_direct_updates, inv)
+                f_amd = pool.submit(search_amd_direct_updates, inv, motherboard_name=mb_fast, cpu_name=cpu_fast)
+                f_intel = pool.submit(search_intel_direct_updates, inv)
+                futures_map: dict[concurrent.futures.Future, tuple[str, str]] = {
+                    f_health: ("health", "Systemgesundheit & HVCI geprüft"),
+                    f_nv: ("nv", "NVIDIA WHQL-Abfrage abgeschlossen"),
+                    f_amd: ("amd", "AMD WHQL-Abfrage abgeschlossen"),
+                    f_intel: ("intel", "Intel WHQL-Abfrage abgeschlossen"),
+                }
+                if include_other_wua:
+                    f_cat = pool.submit(search_all_devices_catalog_updates, inv, exclude_nvidia_amd=True)
+                    f_wua = pool.submit(search_wua_driver_updates, inv)
+                    futures_map[f_cat] = ("cat", "Microsoft WHQL-Katalogscan abgeschlossen")
+                    futures_map[f_wua] = ("wua", "Windows Update (WUA) abgeschlossen")
+
+                total_tasks = len(futures_map)
+                done_tasks = 0
+                for fut in concurrent.futures.as_completed(futures_map):
+                    key, label = futures_map[fut]
+                    done_tasks += 1
+                    pct = 35 + int((done_tasks / total_tasks) * 60)
+                    _step(pct, label)
+                    if my_token != self._scan_token:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return None
+                    res_val = fut.result()
+                    if key == "health":
+                        health = res_val
+                    elif key == "nv":
+                        nv_cands, _ = res_val
+                    elif key == "amd":
+                        amd_cands, _ = res_val
+                    elif key == "intel":
+                        intel_cands, _ = res_val
+                    elif key == "cat":
+                        cat_cands, _ = res_val
+                    elif key == "wua":
+                        wua_cands, _ = res_val
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+            for c in nv_cands:
+                _add_cand(c)
+            for c in amd_cands:
+                _add_cand(c)
+            for c in intel_cands:
+                _add_cand(c)
+            for c in cat_cands:
+                _add_cand(c)
+            for c in wua_cands:
+                if is_microsoft_nvidia_or_amd_driver(c):
+                    continue
+                _add_cand(c)
+
+            _step(100, "Scan abgeschlossen.")
+            deduped = deduplicate_and_select_newest_candidates(found, inventory=inv)
+            deduped = [
+                c for c in deduped
+                if (c.device_instance_id or c.update_id).strip().lower() not in ignored_keys
+                and c.update_id.strip().lower() not in ignored_keys
+            ]
+            return inv, health, assessments, deduped
+
+        def _done(res):
+            if res is None or my_token != self._scan_token:
+                return
+            inv, health, assessments, found = res
+            self.inventory = inv
+            self.health = health
+            self.assessments = assessments
+            self.updates = found
+
+            self.updates_view.set_busy(False)
+            self.updates_view.update_system_summary(inv, health, assessments)
+            self._apply_scan_lists_to_views()
+            self.cleaner_view.set_assessments(assessments)
+            self.backup_view.update_system_state(inv, health, assessments)
+            self._refresh_tools_state()
+
+            self.audit_db.log(
+                "SCAN",
+                "Treiber- & Alle-Geräte-WHQL-Scan abgeschlossen",
+                f"{len(inv.connected_devices)} Geräte / {len(found)} Updates",
+                f"Score: {health.health_score}/100 · Quellen: NVIDIA/AMD/Intel Direkt"
+                + (" + MS WHQL-Katalog & Windows Update" if include_other_wua else ""),
+                "SUCCESS",
+            )
+            self._refresh_vault_and_audit()
+            self.lbl_status_msg.setText(
+                f"Scan fertig: {len(inv.connected_devices)} Geräte · {len(found)} WHQL-Update(s) · Score {health.health_score}/100."
+            )
+
+        def _err(err: str) -> None:
+            if my_token != self._scan_token:
+                return
+            self.updates_view.set_busy(False, "Scan fehlgeschlagen.", mode="scan")
+            QMessageBox.critical(self, "Scan fehlgeschlagen", self._first_error_line(err))
+
+        self._run_bg(
+            _job,
+            _done,
+            on_progress=lambda msg: self._on_scan_progress_msg(msg, my_token),
+            status_start="Scanne alle Geräte & suche WHQL-Treiber...",
+            on_err=_err,
+        )
+
+    def _on_scan_progress_msg(self, msg: str, token: Optional[int] = None) -> None:
+        if token is not None and token != self._scan_token:
+            return
+        if msg.startswith("__PCT__"):
+            try:
+                rest = msg[7:]
+                pct_str, txt = rest.split("|", 1)
+                self.updates_view.set_scan_progress(int(pct_str), txt)
+                self.lbl_status_msg.setText(txt)
+            except Exception:
+                pass
+        elif msg:
+            self.updates_view.lbl_scan_device.setText(msg)
+
+    # ======================================================================
+    # 2. 2-PHASEN-DOWNLOAD & INSTALLATION
+    # ======================================================================
+    def _open_preflight_report(self, report: PreFlightReport) -> None:
+        self.last_preflight = report
+        status_de = {"PASS": "OK", "WARN": "Hinweis", "FAIL": "Fehler", "INFO": "Info"}
+        lines = [
+            f"Urteil: {report.verdict_title}",
+            f"WHQL bestanden: {'Ja' if report.whql_passed else 'Nein'} | Risiko: {report.risk_level}",
+            "",
+            *[f"[{status_de.get(c.status.value, c.status.value)}] {c.title}: {c.summary}" for c in report.checks],
+        ]
+        QMessageBox.information(self, "WHQL-Prüfbericht", "\n".join(lines))
+
+    def start_batch_download_and_verify(
+        self,
+        candidates: list[UpdateCandidate],
+        auto_install_after: bool,
+        create_rp: bool,
+        backup_existing: bool,
+    ) -> None:
+        if not candidates or self._transfer_busy:
+            return
+        candidates = deduplicate_and_select_newest_candidates(candidates, inventory=self.inventory)
+        if not candidates:
+            return
+        self._transfer_busy = True
+        self.updates_view.set_busy(True, f"Lade {len(candidates)} Datei(en) herunter...", mode="transfer")
+        devs = self.inventory.connected_devices if self.inventory else []
+        hvci_on = self.health.hvci_running if self.health else True
+
+        def _done(items: list[QueuedDriverDownload]) -> None:
+            self._transfer_busy = False
+            merged_by_id = {q.candidate.update_id: q for q in self.queued_downloads}
+            for it in items:
+                merged_by_id[it.candidate.update_id] = it
+            self.queued_downloads = list(merged_by_id.values())
+            self.updates_view.set_busy(False)
+            self.updates_view.set_queued_downloads(self.queued_downloads)
+
+            dl_ok = sum(1 for it in items if it.downloaded_bytes > 0 or it.ready_to_install)
+            ready = [it for it in items if it.ready_to_install]
+            blocked = [it for it in items if not it.ready_to_install]
+
+            for it in items:
+                if it.preflight_report is not None:
+                    self.last_preflight = it.preflight_report
+
+            self.audit_db.log(
+                "VERIFY",
+                "Download & Signatur-/WHQL-Prüfung abgeschlossen",
+                f"{dl_ok}/{len(candidates)} geladen, {len(ready)} bereit",
+                f"Blockiert/Fehler: {len(blocked)}",
+                "SUCCESS" if ready else "WARNING",
+            )
+            self._refresh_audit_log()
+            self.lbl_status_msg.setText(
+                f"{dl_ok}/{len(candidates)} Datei(en) heruntergeladen · {len(ready)} geprüft & bereit zur Installation."
+            )
+
+            if auto_install_after and ready:
+                self.start_install_queued_downloads(ready, create_rp, backup_existing, skip_confirm=True)
+            elif auto_install_after and not ready:
+                reasons: list[str] = []
+                for it in blocked[:5]:
+                    title = it.candidate.device_name or it.candidate.title
+                    rep = it.preflight_report
+                    if rep is not None:
+                        fails = [c.summary for c in rep.checks if c.blocking and c.status.value == "FAIL"]
+                        detail = "; ".join(fails) if fails else (rep.verdict_summary or rep.verdict_title)
+                    else:
+                        detail = it.error_message or it.vendor_verification_note or "Prüfung fehlgeschlagen."
+                    reasons.append(f"• {title}: {detail}")
+                QMessageBox.warning(
+                    self,
+                    "Installation blockiert",
+                    "Die Installation wurde aus Sicherheitsgründen blockiert:\n\n" + "\n".join(reasons),
+                )
+            elif len(candidates) == 1 and blocked and items[0].preflight_report is not None:
+                self._open_preflight_report(items[0].preflight_report)
+
+        def _err(err: str) -> None:
+            self._transfer_busy = False
+            self.updates_view.set_busy(False, "Download fehlgeschlagen.", mode="transfer")
+            QMessageBox.critical(self, "Download-Fehler", self._first_error_line(err))
+
+        self._run_bg(
+            download_and_verify_batch,
+            _done,
+            candidates,
+            devs,
+            hvci_active_on_host=hvci_on,
+            pass_progress=True,
+            pass_transfer=True,
+            on_transfer=self.updates_view.update_transfer_progress,
+            status_start=f"Lade {len(candidates)} Treiberpaket(e) herunter...",
+            on_err=_err,
+        )
+
+    def start_install_queued_downloads(
+        self,
+        queued_items: list[QueuedDriverDownload],
+        create_rp: bool,
+        backup_existing: bool,
+        *,
+        skip_confirm: bool = False,
+    ) -> None:
+        if self._transfer_busy:
+            return
+        ready = [q for q in queued_items if q.ready_to_install]
+        if not ready:
+            QMessageBox.information(self, "Keine Pakete bereit", "Keine signaturgeprüften Downloads vorhanden.")
+            return
+
+        nv_item = next(
+            (q for q in ready if q.is_vendor_exe and "NVIDIA" in q.candidate.source.upper() and q.local_file_path),
+            None,
+        )
+        if nv_item is not None:
+            self._transfer_busy = True
+            self.updates_view.set_busy(True, "Prüfe NVIDIA-Paketkomponenten...", mode="transfer")
+
+            def _nv_inspected(avail: Optional[set[str]]) -> None:
+                self._transfer_busy = False
+                self.updates_view.set_busy(False, mode="transfer")
+                self._continue_install_queued_downloads(
+                    ready,
+                    create_rp,
+                    backup_existing,
+                    skip_confirm=skip_confirm,
+                    nvidia_avail=avail,
+                )
+
+            def _nv_err(_err: str) -> None:
+                self._transfer_busy = False
+                self.updates_view.set_busy(False, mode="transfer")
+                self._continue_install_queued_downloads(
+                    ready,
+                    create_rp,
+                    backup_existing,
+                    skip_confirm=skip_confirm,
+                    nvidia_avail=None,
+                )
+
+            self._run_bg(
+                lambda: inspect_nvidia_archive_components(nv_item.local_file_path) or None,
+                _nv_inspected,
+                pass_progress=False,
+                status_start="Analysiere NVIDIA-Installationskomponenten...",
+                on_err=_nv_err,
+            )
+            return
+
+        self._continue_install_queued_downloads(
+            ready,
+            create_rp,
+            backup_existing,
+            skip_confirm=skip_confirm,
+            nvidia_avail=None,
+        )
+
+    def _continue_install_queued_downloads(
+        self,
+        ready: list[QueuedDriverDownload],
+        create_rp: bool,
+        backup_existing: bool,
+        *,
+        skip_confirm: bool = False,
+        nvidia_avail: Optional[set[str]] = None,
+    ) -> None:
+        nvidia_cleanstall_options: Optional[NvidiaCleanstallOptions] = None
+        nv_item = next(
+            (q for q in ready if q.is_vendor_exe and "NVIDIA" in q.candidate.source.upper() and q.local_file_path),
+            None,
+        )
+        if nv_item is not None:
+            dlg = NvidiaInstallModeDialog(
+                nv_item.candidate.title,
+                nv_item.local_file_path,
+                nv_item.downloaded_bytes or nv_item.candidate.size_bytes,
+                available_components=nvidia_avail,
+                parent=self,
+            )
+            if not dlg.exec() or not dlg.selected_mode:
+                return
+            if dlg.selected_mode == "cleanstall":
+                nvidia_cleanstall_options = dlg.cleanstall_options
+            if len(ready) == 1:
+                skip_confirm = True
+
+        amd_adrenalin_options: Optional[AmdAdrenalinOptions] = None
+        amd_options_by_uid: dict[str, AmdAdrenalinOptions] = {}
+        amd_items = [
+            q for q in ready
+            if q.is_vendor_exe and "AMD" in q.candidate.source.upper() and q.local_file_path
+        ]
+        for amd_item in amd_items:
+            amd_dlg = AmdInstallModeDialog(
+                amd_item.candidate.title,
+                amd_item.local_file_path,
+                amd_item.downloaded_bytes or amd_item.candidate.size_bytes,
+                is_chipset=is_amd_chipset_candidate(amd_item.candidate),
+                is_web_installer=is_amd_web_installer(amd_item.local_file_path),
+                parent=self,
+            )
+            if not amd_dlg.exec() or not amd_dlg.selected_mode:
+                return
+            if amd_dlg.selected_mode == "direct" and amd_dlg.adrenalin_options is not None:
+                amd_options_by_uid[amd_item.candidate.update_id] = amd_dlg.adrenalin_options
+                if amd_adrenalin_options is None:
+                    amd_adrenalin_options = amd_dlg.adrenalin_options
+            if len(ready) == 1:
+                skip_confirm = True
+
+        if not skip_confirm:
+            names_preview = "\n".join(
+                f"  • {q.candidate.device_name or q.candidate.title} ({q.candidate.source})"
+                for q in ready[:8]
+            )
+            reply = QMessageBox.question(
+                self,
+                f"{len(ready)} geprüfte Treiber jetzt installieren?",
+                f"Alle Dateien wurden heruntergeladen & signaturgeprüft:\n\n{names_preview}\n\n"
+                f"• Wiederherstellungspunkt: {'Ja' if create_rp else 'Nein'}\n"
+                f"• Aktuelle Treiber sichern (SHA-256): {'Ja' if backup_existing else 'Nein'}\n\n"
+                "Installation jetzt sicher starten?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self._transfer_busy = True
+        self.updates_view.set_busy(True, f"Installiere {len(ready)} Paket(e)...", mode="transfer")
+        devs = self.inventory.connected_devices if self.inventory else []
+
+        def _done(session: InstallSessionResult) -> None:
+            self._transfer_busy = False
+            self.updates_view.set_busy(False, mode="transfer")
+            self._handle_install_session_result(session)
+
+        def _err(err: str) -> None:
+            self._transfer_busy = False
+            self.updates_view.set_busy(False, "Installation fehlgeschlagen.", mode="transfer")
+            QMessageBox.critical(self, "Installationsfehler", self._first_error_line(err))
+
+        self._run_bg(
+            install_downloaded_batch,
+            _done,
+            ready,
+            devs,
+            create_restore_point=create_rp,
+            backup_existing=backup_existing,
+            delete_after_install=bool(self.app_settings.get("auto_delete_packages", False)),
+            nvidia_cleanstall_options=nvidia_cleanstall_options,
+            amd_adrenalin_options=amd_adrenalin_options,
+            amd_options_by_uid=amd_options_by_uid or None,
+            audit_db=self.audit_db,
+            pass_progress=True,
+            pass_transfer=True,
+            on_transfer=self.updates_view.update_transfer_progress,
+            status_start=f"Installiere {len(ready)} Treiberpaket(e)...",
+            on_err=_err,
+        )
+
+    # ======================================================================
+    # 3. INSPEKTION & SCHUTZSCHILD-ERGEBNIS
+    # ======================================================================
+    def _handle_install_session_result(self, session: InstallSessionResult) -> None:
+        self._refresh_vault_and_audit()
+        if session.installed_update_ids:
+            done_ids = set(session.installed_update_ids)
+            self.updates = [u for u in self.updates if u.update_id not in done_ids]
+            self.queued_downloads = [q for q in self.queued_downloads if q.candidate.update_id not in done_ids]
+            self._apply_scan_lists_to_views()
+            self.updates_view.set_queued_downloads(self.queued_downloads)
+
+        if not session.post_install_healthy and session.pre_install_backups:
+            reply = QMessageBox.warning(
+                self,
+                "Gerätefehler nach Installation erkannt",
+                f"Nach der Installation meldet ein Gerät einen Fehler:\n\n"
+                + "\n".join(session.post_install_problems[:6])
+                + "\n\nSoll sofort auf die gesicherte Vorversion zurückgerollt werden?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._transfer_busy = True
+                self.updates_view.set_busy(True, "Führe Rollback aus...", mode="transfer")
+
+                def _rb_done(rb_res) -> None:
+                    self._transfer_busy = False
+                    self.updates_view.set_busy(False, mode="transfer")
+                    ok, msg = rb_res
+                    self._refresh_vault_and_audit()
+                    (QMessageBox.information if ok else QMessageBox.warning)(self, "Rollback", msg)
+
+                def _rb_err(err: str) -> None:
+                    self._transfer_busy = False
+                    self.updates_view.set_busy(False, "Rollback fehlgeschlagen.", mode="transfer")
+                    QMessageBox.critical(self, "Rollback-Fehler", self._first_error_line(err))
+
+                self._run_bg(
+                    rollback_session,
+                    _rb_done,
+                    session,
+                    audit_db=self.audit_db,
+                    pass_progress=False,
+                    status_start="Führe Treiber-Rollback aus...",
+                    on_err=_rb_err,
+                )
+                return
+
+        if session.installed_update_ids:
+            self._refresh_driverstore_after_cleanup()
+        if not session.success:
+            QMessageBox.warning(self, "Installation Hinweis", f"{session.summary}\n\n{session.details}")
+            return
+        QMessageBox.information(self, "Installation abgeschlossen", session.summary)
+
+    # ======================================================================
+    # 4. DIREKTE DRIVERSTORE-BEREINIGUNG (OHNE SCHUTZSCHALTUNGEN)
+    # ======================================================================
+    def _refresh_driverstore_after_cleanup(self) -> None:
+        def _rescan(progress_cb=None):
+            inv = scan_system_inventory(progress_cb=progress_cb)
+            assessments = assess_driverstore_cleanup(inv)
+            return inv, assessments
+
+        def _done(res) -> None:
+            inv, assessments = res
+            self.inventory = inv
+            self.assessments = assessments
+            self.cleaner_view.set_assessments(assessments)
+            self._apply_scan_lists_to_views()
+            self._refresh_tools_state()
+            self._update_cockpit_and_nav_badges()
+            if self.health is not None:
+                self.updates_view.update_system_summary(inv, self.health, assessments)
+                self.backup_view.update_system_state(inv, self.health, assessments)
+            self.lbl_status_msg.setText(
+                f"DriverStore aktualisiert: {len(inv.oem_packages)} OEM-Paket(e) vorhanden."
+            )
+
+        self._run_bg(
+            _rescan,
+            _done,
+            status_start="Aktualisiere DriverStore-Liste nach Bereinigung...",
+        )
+
+    def run_cleanup_confirmed(
+        self,
+        assessments: list[CleanupAssessment],
+    ) -> None:
+        if not assessments or self._cleanup_busy:
+            return
+        total_mb = sum(a.package.size_bytes for a in assessments) / (1024 * 1024)
+        active_cnt = sum(1 for a in assessments if a.safety_state == CleanupSafetyState.CLEANABLE_ACTIVE)
+        lines = [
+            f"Möchten Sie {len(assessments)} ausgewählte(s) Treiberpaket(e) ({total_mb:.1f} MB) jetzt direkt bereinigen?",
+            "",
+            "• Ausführung: pnputil /delete-driver <oemXX.inf> /uninstall /force",
+            "• Geschützte Klassen (Monitor, Drucker, Tastatur, Maus, Windows-Inbox, Boot-/Systemdienste, Sicherheit/Antivirus, Chipsatz/Speicher & aktives Netzwerk/WLAN) bleiben gesperrt.",
+        ]
+        if active_cnt > 0:
+            lines.append(f"• Hinweis: {active_cnt} Paket(e) davon sind aktuell einem aktiven Gerät zugeordnet.")
+
+        reply = QMessageBox.question(
+            self,
+            "Treiberbereinigung starten?",
+            "\n".join(lines),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self._cleanup_busy = True
+        try:
+            self.cleaner_view.set_busy(True)
+        except Exception:
+            self._cleanup_busy = False
+            raise
+
+        def _done(res) -> None:
+            self._cleanup_busy = False
+            self.cleaner_view.set_busy(False)
+            self.cleaner_view.lock_again()
+            self._refresh_vault_and_audit()
+            mb = res.reclaimed_bytes / (1024 * 1024)
+            summary_lines = [
+                "Treiberbereinigung abgeschlossen:",
+                "",
+                f"• Entfernt (/uninstall /force): {len(res.removed_packages)} Paket(e) ({mb:.1f} MB)",
+            ]
+            if res.skipped_or_blocked:
+                summary_lines.append(f"• Ausgeschlossen: {len(res.skipped_or_blocked)}")
+            if res.reboot_required:
+                summary_lines.append("• Hinweis: Mindestens ein Treiber erfordert einen Windows-Neustart (Code 3010).")
+            if res.errors:
+                summary_lines.append(f"• Fehler: {len(res.errors)}\n\nDetails:\n" + "\n".join(res.errors[:6]))
+            QMessageBox.information(self, "Treiberbereinigung abgeschlossen", "\n".join(summary_lines))
+            self._refresh_driverstore_after_cleanup()
+
+        def _err(err: str) -> None:
+            self._cleanup_busy = False
+            self.cleaner_view.set_busy(False)
+            QMessageBox.critical(self, "Bereinigung fehlgeschlagen", self._first_error_line(err))
+
+        self._run_bg(
+            execute_safe_cleanup,
+            _done,
+            assessments,
+            dry_run=False,
+            force_uninstall=True,
+            audit_db=self.audit_db,
+            status_start="Bereinige ausgewählte Treiberpakete (/uninstall /force)...",
+            on_err=_err,
+        )
+
+    # ======================================================================
+    # 5. EXPORT & BERICHTE
+    # ======================================================================
+    def start_export_network_drivers(self, folder: str) -> None:
+        if not self.inventory:
+            QMessageBox.information(self, "Scan erforderlich", "Bitte zuerst einen Scan durchführen.")
+            return
+
+        def _done(res) -> None:
+            cnt, dest, msgs = res
+            self._refresh_audit_log()
+            QMessageBox.information(
+                self,
+                "Offline-Netzwerktreiber exportiert",
+                f"{cnt} OEM-Netzwerktreiber nach '{dest}' exportiert.\n\n" + ("\n".join(msgs) if msgs else ""),
+            )
+
+        self._run_bg(
+            export_network_drivers,
+            _done,
+            self.inventory,
+            folder,
+            audit_db=self.audit_db,
+            pass_progress=False,
+            status_start="Exportiere Offline-Netzwerktreiber...",
+        )
+
+    def export_system_html_report(self) -> None:
+        try:
+            path = export_html_report(
+                self.inventory,
+                self.health,
+                assessments=self.assessments,
+                preflight=self.last_preflight,
+            )
+        except OSError as exc:
+            QMessageBox.warning(self, "Export fehlgeschlagen", f"HTML-Bericht konnte nicht gespeichert werden:\n{exc}")
+            return
+        self.audit_db.log("SYSTEM", "HTML-Bericht exportiert", str(path), "Bericht gespeichert.", "SUCCESS")
+        self._refresh_audit_log()
+        if QMessageBox.question(self, "HTML-Bericht gespeichert", f"Gespeichert unter:\n{path}\n\nJetzt öffnen?") == QMessageBox.StandardButton.Yes:
+            try:
+                os.startfile(str(path))
+            except OSError as exc:
+                QMessageBox.warning(self, "Öffnen fehlgeschlagen", f"Datei konnte nicht geöffnet werden:\n{exc}")
+
+    def export_system_json_report(self) -> None:
+        try:
+            path = export_json_report(
+                self.inventory,
+                self.health,
+                assessments=self.assessments,
+                audit_events=self.audit_db.get_audit_events(limit=100),
+            )
+        except OSError as exc:
+            QMessageBox.warning(self, "Export fehlgeschlagen", f"JSON-Bericht konnte nicht gespeichert werden:\n{exc}")
+            return
+        self.audit_db.log("SYSTEM", "JSON-Bericht exportiert", str(path), "Bericht gespeichert.", "SUCCESS")
+        self._refresh_audit_log()
+        QMessageBox.information(self, "JSON-Bericht gespeichert", f"JSON-Bericht gespeichert:\n{path}")
+
+    def open_amd_direct_installer(self) -> None:
+        if self._transfer_busy:
+            QMessageBox.information(
+                self,
+                "Transfer aktiv",
+                "Bitte warten Sie, bis der laufende Download oder die Installation abgeschlossen ist.",
+            )
+            return
+
+        cpu_name = get_cpu_name_fast()
+        mb_name = get_motherboard_name_fast()
+        installed = _get_installed_amd_software_versions()
+        gpu_desc = ""
+        if self.inventory is not None:
+            amd_gpus = [
+                d for d in self.inventory.connected_devices
+                if d.class_name.lower() == "display"
+                and any("VEN_1002" in h.upper() for h in (d.hardware_ids + [d.instance_id]))
+            ]
+            if amd_gpus:
+                gpu_desc = amd_gpus[0].description
+
+        rec_profile = str(detect_amd_adrenalin_profile(gpu_desc, cpu_name=cpu_name).get("id") or "autodetect")
+        dlg = AmdDirectCenterDialog(
+            cpu_name=cpu_name,
+            gpu_summary=gpu_desc,
+            installed_adrenalin=installed.get("gpu", ""),
+            installed_chipset=installed.get("chipset", ""),
+            recommended_profile=rec_profile,
+            parent=self,
+        )
+        if not dlg.exec():
+            return
+
+        profile_key = dlg.selected_profile
+        create_rp = dlg.chk_restore_point.isChecked()
+        backup_existing = dlg.chk_backup_driver.isChecked()
+
+        self.nav_list.setCurrentRow(0)
+        self.updates_view.set_busy(True, "Ermittle offizielles AMD-WHQL-Paket...")
+
+        def _done(cand: UpdateCandidate) -> None:
+            self.updates_view.set_busy(False)
+            self.start_batch_download_and_verify(
+                [cand],
+                auto_install_after=True,
+                create_rp=create_rp,
+                backup_existing=backup_existing,
+            )
+
+        def _err(err: str) -> None:
+            self.updates_view.set_busy(False, "AMD-Paketabfrage fehlgeschlagen.", mode="scan")
+            QMessageBox.critical(self, "AMD Adrenalin Abruf fehlgeschlagen", self._first_error_line(err))
+
+        self._run_bg(
+            resolve_amd_direct_package,
+            _done,
+            profile_key,
+            inventory=self.inventory,
+            motherboard_name=mb_name,
+            cpu_name=cpu_name,
+            pass_progress=True,
+            status_start="Ermittle offizielles AMD-WHQL-Paket...",
+            on_err=_err,
+        )

@@ -1,0 +1,80 @@
+name: Build & Release Treibwerk
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Versionsabgleich (Git-Tag vs. APP_VERSION)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        run: |
+          $tagVersion = "${{ github.ref_name }}".TrimStart('v', 'V')
+          if ($tagVersion -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+            throw "Ungültiges Tag-Format '$tagVersion'. Nur stabile SemVer-Tags (z. B. v1.0.1) sind erlaubt."
+          }
+          $appVersion = (python -B -c "import sys; sys.path.insert(0, 'Quellcode'); from treibwerk.config import APP_VERSION; print(APP_VERSION)").Trim()
+          if ($appVersion -ne $tagVersion) {
+            throw "Versionskonflikt: Git-Tag ist '$tagVersion', aber APP_VERSION in config.py ist '$appVersion'."
+          }
+          Write-Host "Versionsabgleich OK: v$appVersion"
+
+      - name: Abhängigkeiten installieren
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r Quellcode/requirements.txt pyinstaller
+
+      - name: Automatisierte Tests ausführen
+        working-directory: Quellcode
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Treibwerk-Setup.exe & SHA-256-Prüfsumme bauen
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File .\Quellcode\build_installer.ps1
+
+      - name: Build-Artefakte & SHA-256 verifizieren
+        shell: powershell
+        run: |
+          $exe = Resolve-Path .\Treibwerk-Setup.exe
+          $shaFile = Resolve-Path .\Treibwerk-Setup.exe.sha256
+          $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $content = (Get-Content -LiteralPath $shaFile -Raw).Trim()
+          if (-not $content.StartsWith("$actual  Treibwerk-Setup.exe")) {
+            throw "SHA-256-Verifizierung fehlgeschlagen: $content vs $actual"
+          }
+          Write-Host "Verifiziert: $content"
+
+      - name: Artefakte hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: Treibwerk-Setup
+          path: |
+            Treibwerk-Setup.exe
+            Treibwerk-Setup.exe.sha256
+
+      - name: GitHub Release veröffentlichen
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            Treibwerk-Setup.exe
+            Treibwerk-Setup.exe.sha256

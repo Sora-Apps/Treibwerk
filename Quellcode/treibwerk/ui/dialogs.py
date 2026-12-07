@@ -1,0 +1,1629 @@
+"""Sicherheits-Dialoge: 6-Schichten-Bereinigungsbestätigung & NVIDIA Clean-Install/Tweaker."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+from typing import Optional
+
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt
+from PyQt6.QtGui import QColor, QFont
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from treibwerk.config import CLEANUP_CONFIRMATION_WORD, get_class_display_name_de
+from treibwerk.core.amd_adrenalin import AmdAdrenalinOptions
+from treibwerk.core.nvidia_cleanstall import NvidiaCleanstallOptions
+from treibwerk.core.portable_guard import PortableFolderStatus, assess_portable_folder
+from treibwerk.models import CleanupAssessment, DeviceInfo, UpdateCandidate, format_bytes_de, format_date_de
+from treibwerk.ui.theme import (
+    ElidedLabel,
+    apply_windows_titlebar_theme,
+    create_app_icon,
+    create_category_icon,
+    create_category_pixmap,
+    create_status_circle_pixmap,
+    create_whql_shield_pixmap,
+    detect_icon_vendor,
+    format_tooltip,
+    get_palette,
+)
+
+
+class _DialogTitlebarFilter(QObject):
+    """Wendet die Windows-11-DWM-Titelleiste auch nach Show/WindowFlags-Neuerstellung sauber an."""
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Show and isinstance(obj, QDialog):
+            mode = str(getattr(obj, "_titlebar_mode", "dark") or "dark")
+            apply_windows_titlebar_theme(obj, mode, use_bg_color=True)
+        return super().eventFilter(obj, event)
+
+
+def _apply_dialog_titlebar(dlg: QDialog, parent: QWidget | None) -> None:
+    mode = str(getattr(parent, "theme_mode", "dark") or "dark")
+    setattr(dlg, "_titlebar_mode", mode)
+    flt = _DialogTitlebarFilter(dlg)
+    setattr(dlg, "_titlebar_filter", flt)
+    dlg.installEventFilter(flt)
+    apply_windows_titlebar_theme(dlg, mode, use_bg_color=True)
+
+
+class SafeCleanupConfirmDialog(QDialog):
+    """Mehrstufiger Sicherheitsdialog vor realer DriverStore-Bereinigung (erfordert Wort 'BEREINIGEN')."""
+
+    def __init__(self, assessments: list[CleanupAssessment], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Sicherheitsbestätigung — 6-Schichten-Treiberbereinigung")
+        self.resize(740, 500)
+        _apply_dialog_titlebar(self, parent)
+        self.confirmed_token = ""
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+
+        banner = QFrame()
+        banner.setObjectName("BannerWarn")
+        b_lay = QVBoxLayout(banner)
+        lbl_b = QLabel(
+            "LETZTE SICHERHEITSPRÜFUNG VOR DER DRIVERSTORE-BEREINIGUNG\n"
+            "• Alle untenstehenden Pakete sind nachweislich NICHT aktiv und NICHT an getrennte Geräte oder Boot-Dienste gebunden.\n"
+            "• Die Entfernung erfolgt direkt über das Windows-eigene Werkzeug pnputil."
+        )
+        lbl_b.setWordWrap(True)
+        lbl_b.setProperty("role", "muted")
+        b_lay.addWidget(lbl_b)
+        layout.addWidget(banner)
+
+        total_mb = sum(a.package.size_bytes for a in assessments) / (1024 * 1024)
+        lbl_sum = QLabel(f"Ausgewählte Pakete: {len(assessments)}  |  Freizugebender Speicherplatz: {total_mb:.1f} MB")
+        lbl_sum.setProperty("role", "section")
+        layout.addWidget(lbl_sum)
+
+        tbl = QTableWidget(len(assessments), 5)
+        tbl.setHorizontalHeaderLabels(["OEM INF", "Original", "Anbieter", "Größe", "Nachweis"])
+        tbl.verticalHeader().setVisible(False)
+        tbl.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        for row, a in enumerate(assessments):
+            tbl.setItem(row, 0, QTableWidgetItem(a.package.published_name))
+            tbl.setItem(row, 1, QTableWidgetItem(a.package.original_name))
+            tbl.setItem(row, 2, QTableWidgetItem(a.package.provider_name))
+            tbl.setItem(row, 3, QTableWidgetItem(f"{a.package.size_mb:.1f} MB"))
+            tbl.setItem(row, 4, QTableWidgetItem(a.reason_title))
+        layout.addWidget(tbl, 1)
+
+        # Bestätigungswort-Eingabe
+        lbl_prompt = QLabel(
+            f"Tippen Sie zur bewussten Freigabe exakt das Wort  <b>{CLEANUP_CONFIRMATION_WORD}</b>  ein:"
+        )
+        layout.addWidget(lbl_prompt)
+
+        self.inp_token = QLineEdit()
+        self.inp_token.setPlaceholderText(f"Hier '{CLEANUP_CONFIRMATION_WORD}' eingeben...")
+        self.inp_token.textChanged.connect(self._on_text_changed)
+        layout.addWidget(self.inp_token)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Abbrechen (Nichts verändern)")
+        btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(btn_cancel)
+
+        self.btn_confirm = QPushButton("Jetzt bereinigen")
+        self.btn_confirm.setProperty("variant", "warning")
+        self.btn_confirm.setEnabled(False)
+        self.btn_confirm.clicked.connect(self._accept_confirmed)
+        btns.addWidget(self.btn_confirm)
+        layout.addLayout(btns)
+
+    def _on_text_changed(self, text: str) -> None:
+        ok = text.strip().upper() == CLEANUP_CONFIRMATION_WORD
+        self.btn_confirm.setEnabled(ok)
+
+    def _accept_confirmed(self) -> None:
+        self.confirmed_token = self.inp_token.text().strip().upper()
+        self.accept()
+
+
+class NvidiaInstallModeDialog(QDialog):
+    """Integrierter 2-Seiten-Dialog nach NVIDIA-Download: Moduswahl & eigener deutscher Clean-Install/Tweaker."""
+
+    def __init__(
+        self,
+        driver_title: str,
+        local_exe_path: str,
+        size_bytes: int = 0,
+        available_components: Optional[set[str]] = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.local_exe_path = str(local_exe_path)
+        self.available_components = {c.lower() for c in available_components} if available_components else None
+        self.selected_mode: str = ""
+        self.cleanstall_options: Optional[NvidiaCleanstallOptions] = None
+
+        self.setWindowTitle("NVIDIA-Treiber installieren")
+        self.setWindowIcon(create_app_icon(64))
+        self.resize(700, 480)
+        self.setMinimumSize(660, 440)
+        _apply_dialog_titlebar(self, parent)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # --- Kopf-Karte mit GPU-Icon, Badges & verifizierter lokaler Datei ---
+        hdr_card = QFrame()
+        hdr_card.setObjectName("Card")
+        hc_lay = QHBoxLayout(hdr_card)
+        hc_lay.setContentsMargins(14, 10, 14, 10)
+        hc_lay.setSpacing(12)
+
+        lbl_gpu = QLabel()
+        lbl_gpu.setFixedSize(40, 40)
+        lbl_gpu.setPixmap(create_category_pixmap("Display", 38, vendor="nvidia"))
+        hc_lay.addWidget(lbl_gpu)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(4)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+
+        lbl_title = ElidedLabel(driver_title or "NVIDIA GeForce WHQL-Treiber")
+        lbl_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        lbl_title.setToolTip(driver_title or "NVIDIA GeForce WHQL-Treiber")
+        top_row.addWidget(lbl_title, 1)
+
+        b_nv = QLabel("NVIDIA")
+        b_nv.setProperty("badge", "nvidia")
+        top_row.addWidget(b_nv)
+
+        lbl_sh = QLabel()
+        lbl_sh.setFixedSize(16, 16)
+        lbl_sh.setPixmap(create_whql_shield_pixmap(16))
+        top_row.addWidget(lbl_sh)
+
+        b_whql = QLabel("WHQL")
+        b_whql.setProperty("badge", "whql")
+        top_row.addWidget(b_whql)
+        info_col.addLayout(top_row)
+
+        exe_p = Path(self.local_exe_path)
+        sz_txt = f"  ·  {format_bytes_de(size_bytes)}" if size_bytes else ""
+        lbl_file = ElidedLabel(f"Lokale Datei: {exe_p.name}{sz_txt}")
+        lbl_file.setProperty("role", "muted")
+        lbl_file.setToolTip(self.local_exe_path)
+        info_col.addWidget(lbl_file)
+        hc_lay.addLayout(info_col, 1)
+
+        self.btn_open_dir = QPushButton("Ordner")
+        self.btn_open_dir.setProperty("variant", "ghost")
+        self.btn_open_dir.setToolTip("Treiber-Ordner im Explorer öffnen")
+        self.btn_open_dir.clicked.connect(self._open_driver_folder)
+        hc_lay.addWidget(self.btn_open_dir)
+        root.addWidget(hdr_card)
+
+        # --- 2-Seiten-Stack: Seite 0 (Moduswahl) | Seite 1 (Eigener Clean-Install & Tweaker) ---
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_page_mode())
+        self.pages.addWidget(self._build_page_tweaker())
+        root.addWidget(self.pages, 1)
+
+        self._apply_preset(NvidiaCleanstallOptions.gaming(), self.btn_preset_gaming)
+
+    def _build_page_mode(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 2, 0, 0)
+        lay.setSpacing(10)
+
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(12)
+
+        # Linke Karte: Eigener Clean-Install & Tweaker (Empfohlen)
+        card_tweak = QFrame()
+        card_tweak.setObjectName("Card")
+        ct_lay = QVBoxLayout(card_tweak)
+        ct_lay.setContentsMargins(14, 12, 14, 12)
+        ct_lay.setSpacing(8)
+
+        ct_hdr = QHBoxLayout()
+        ct_hdr.setSpacing(6)
+        lbl_ct = QLabel("Tweaken (Clean-Install)")
+        lbl_ct.setStyleSheet("font-size: 13px; font-weight: 700;")
+        ct_hdr.addWidget(lbl_ct)
+        ct_hdr.addStretch()
+        b_rec = QLabel("Empfohlen")
+        b_rec.setProperty("badge", "nvidia")
+        ct_hdr.addWidget(b_rec)
+        ct_lay.addLayout(ct_hdr)
+
+        lbl_ct_desc = QLabel(
+            "• Komponenten & Bloatware frei abwählen\n"
+            "• Telemetrie aus, MSI-Modus & saubere Installation\n"
+            "• Nutzt die geladene Datei (100 % WHQL)"
+        )
+        lbl_ct_desc.setProperty("role", "muted")
+        lbl_ct_desc.setWordWrap(True)
+        ct_lay.addWidget(lbl_ct_desc)
+        ct_lay.addStretch()
+
+        self.btn_tweak = QPushButton("Anpassen && Tweaken →")
+        self.btn_tweak.setProperty("variant", "cta")
+        self.btn_tweak.setMinimumHeight(36)
+        self.btn_tweak.clicked.connect(lambda: self.pages.setCurrentIndex(1))
+        ct_lay.addWidget(self.btn_tweak)
+        cards_row.addWidget(card_tweak, 1)
+
+        # Rechte Karte: Normal installieren (Standard)
+        card_norm = QFrame()
+        card_norm.setObjectName("Card")
+        cn_lay = QVBoxLayout(card_norm)
+        cn_lay.setContentsMargins(14, 12, 14, 12)
+        cn_lay.setSpacing(8)
+
+        cn_hdr = QHBoxLayout()
+        cn_hdr.setSpacing(6)
+        lbl_cn = QLabel("Normal installieren")
+        lbl_cn.setStyleSheet("font-size: 13px; font-weight: 700;")
+        cn_hdr.addWidget(lbl_cn)
+        cn_hdr.addStretch()
+        b_std = QLabel("Standard")
+        b_std.setProperty("badge", "muted")
+        cn_hdr.addWidget(b_std)
+        cn_lay.addLayout(cn_hdr)
+
+        lbl_cn_desc = QLabel(
+            "• Offizieller NVIDIA WHQL-Assistent\n"
+            "• Standard-Installation ohne Tweaks\n"
+            "• Mit Backup & Wiederherstellungspunkt"
+        )
+        lbl_cn_desc.setProperty("role", "muted")
+        lbl_cn_desc.setWordWrap(True)
+        cn_lay.addWidget(lbl_cn_desc)
+        cn_lay.addStretch()
+
+        self.btn_normal = QPushButton("Normal installieren")
+        self.btn_normal.setMinimumHeight(36)
+        self.btn_normal.clicked.connect(self._choose_normal)
+        cn_lay.addWidget(self.btn_normal)
+        cards_row.addWidget(card_norm, 1)
+
+        lay.addLayout(cards_row, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        self.btn_cancel = QPushButton("Abbrechen")
+        self.btn_cancel.setProperty("variant", "ghost")
+        self.btn_cancel.clicked.connect(self.reject)
+        foot.addWidget(self.btn_cancel)
+        lay.addLayout(foot)
+        return page
+
+    def _build_page_tweaker(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 2, 0, 0)
+        lay.setSpacing(10)
+
+        # Preset-Leiste
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(8)
+        lbl_p = QLabel("Vorlage:")
+        lbl_p.setProperty("role", "muted")
+        preset_row.addWidget(lbl_p)
+
+        self.btn_preset_minimal = QPushButton("Minimal")
+        self.btn_preset_minimal.clicked.connect(
+            lambda: self._apply_preset(NvidiaCleanstallOptions.minimal(), self.btn_preset_minimal)
+        )
+        preset_row.addWidget(self.btn_preset_minimal)
+
+        self.btn_preset_gaming = QPushButton("Gaming (Empfohlen)")
+        self.btn_preset_gaming.setProperty("variant", "primary")
+        self.btn_preset_gaming.clicked.connect(
+            lambda: self._apply_preset(NvidiaCleanstallOptions.gaming(), self.btn_preset_gaming)
+        )
+        preset_row.addWidget(self.btn_preset_gaming)
+
+        self.btn_preset_full = QPushButton("Vollständig")
+        self.btn_preset_full.clicked.connect(
+            lambda: self._apply_preset(NvidiaCleanstallOptions.full(), self.btn_preset_full)
+        )
+        preset_row.addWidget(self.btn_preset_full)
+        preset_row.addStretch()
+        lay.addLayout(preset_row)
+
+        # Zwei Karten nebeneinander: Komponenten & Tweaks
+        cols = QHBoxLayout()
+        cols.setSpacing(12)
+
+        card_comp = QFrame()
+        card_comp.setObjectName("Card")
+        cc_lay = QVBoxLayout(card_comp)
+        cc_lay.setContentsMargins(14, 10, 14, 10)
+        cc_lay.setSpacing(5)
+        lbl_cc = QLabel("Treiber-Komponenten")
+        lbl_cc.setStyleSheet("font-size: 13px; font-weight: 700; padding-bottom: 2px;")
+        cc_lay.addWidget(lbl_cc)
+
+        self.chk_display = QCheckBox("Anzeigetreiber (Pflicht)")
+        self.chk_display.setChecked(True)
+        self.chk_display.setEnabled(False)
+        self.chk_physx = QCheckBox("PhysX Systemsoftware")
+        self.chk_hdaudio = QCheckBox("HDMI / DisplayPort Audio")
+        self.chk_ppc = QCheckBox("USB-C / Type-C Treiber")
+        self.chk_nvapp = QCheckBox("NVIDIA App (Overlay && Hub)")
+        self.chk_shadowplay = QCheckBox("ShadowPlay (Aufnahme)")
+        self.chk_frameview = QCheckBox("FrameView SDK")
+        self.chk_telemetry = QCheckBox("NVIDIA Telemetrie-Modul")
+
+        self.chk_shadowplay.toggled.connect(self._on_shadowplay_toggled)
+        self.chk_nvapp.toggled.connect(self._on_nvapp_toggled)
+
+        for cb in (
+            self.chk_display,
+            self.chk_physx,
+            self.chk_hdaudio,
+            self.chk_ppc,
+            self.chk_nvapp,
+            self.chk_shadowplay,
+            self.chk_frameview,
+            self.chk_telemetry,
+        ):
+            cc_lay.addWidget(cb)
+        cc_lay.addStretch()
+        cols.addWidget(card_comp, 1)
+
+        card_tw = QFrame()
+        card_tw.setObjectName("Card")
+        ctw_lay = QVBoxLayout(card_tw)
+        ctw_lay.setContentsMargins(14, 10, 14, 10)
+        ctw_lay.setSpacing(5)
+        lbl_ctw = QLabel("Tweaks & Installation")
+        lbl_ctw.setStyleSheet("font-size: 13px; font-weight: 700; padding-bottom: 2px;")
+        ctw_lay.addWidget(lbl_ctw)
+
+        self.chk_clean = QCheckBox("Saubere Neuinstallation (-clean)")
+        self.chk_no_telemetry = QCheckBox("Telemetrie-Dienste && Aufgaben deaktivieren")
+        self.chk_msi = QCheckBox("MSI-Modus aktivieren (geringere Latenz)")
+        self.chk_noreboot = QCheckBox("Automatischen Neustart verhindern")
+        self.chk_silent = QCheckBox("Unbeaufsichtigt installieren (ohne Assistent)")
+        self.chk_no_mpo = QCheckBox("Windows MPO deaktivieren (Flacker-Fix)")
+        self.chk_no_ansel = QCheckBox("NVIDIA Ansel deaktivieren")
+        self.chk_no_hdcp = QCheckBox("HDCP deaktivieren (Experten-Tweak)")
+
+        for cb in (
+            self.chk_clean,
+            self.chk_no_telemetry,
+            self.chk_msi,
+            self.chk_noreboot,
+            self.chk_silent,
+            self.chk_no_mpo,
+            self.chk_no_ansel,
+            self.chk_no_hdcp,
+        ):
+            ctw_lay.addWidget(cb)
+        ctw_lay.addStretch()
+        cols.addWidget(card_tw, 1)
+
+        lay.addLayout(cols, 1)
+
+        # Fußzeile Seite 1
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.btn_back = QPushButton("← Zurück")
+        self.btn_back.setProperty("variant", "ghost")
+        self.btn_back.clicked.connect(lambda: self.pages.setCurrentIndex(0))
+        foot.addWidget(self.btn_back)
+        foot.addStretch()
+
+        btn_cancel2 = QPushButton("Abbrechen")
+        btn_cancel2.setProperty("variant", "ghost")
+        btn_cancel2.clicked.connect(self.reject)
+        foot.addWidget(btn_cancel2)
+
+        self.btn_install_tweaked = QPushButton("Getweakt installieren")
+        self.btn_install_tweaked.setProperty("variant", "cta")
+        self.btn_install_tweaked.setMinimumHeight(34)
+        self.btn_install_tweaked.clicked.connect(self._choose_cleanstall)
+        foot.addWidget(self.btn_install_tweaked)
+        lay.addLayout(foot)
+
+        self._apply_available_filter()
+        return page
+
+    def _apply_available_filter(self) -> None:
+        if self.available_components is None:
+            return
+        mapping = (
+            (self.chk_physx, "physx"),
+            (self.chk_hdaudio, "hdaudio"),
+            (self.chk_ppc, "ppc"),
+            (self.chk_nvapp, "nvapp"),
+            (self.chk_shadowplay, "shadowplay"),
+            (self.chk_frameview, "frameviewsdk"),
+            (self.chk_telemetry, "nvtelemetry"),
+        )
+        for cb, key in mapping:
+            if key not in self.available_components:
+                cb.setChecked(False)
+                cb.setEnabled(False)
+
+    def _on_shadowplay_toggled(self, checked: bool) -> None:
+        if checked and self.chk_nvapp.isEnabled():
+            self.chk_nvapp.setChecked(True)
+
+    def _on_nvapp_toggled(self, checked: bool) -> None:
+        if not checked:
+            self.chk_shadowplay.setChecked(False)
+
+    def _apply_preset(
+        self,
+        opts: NvidiaCleanstallOptions,
+        active_btn: Optional[QPushButton] = None,
+    ) -> None:
+        if active_btn is not None:
+            for b in (self.btn_preset_minimal, self.btn_preset_gaming, self.btn_preset_full):
+                b.setProperty("variant", "primary" if b is active_btn else "")
+                b.style().unpolish(b)
+                b.style().polish(b)
+                b.update()
+
+        self.chk_physx.setChecked(opts.include_physx and self.chk_physx.isEnabled())
+        self.chk_hdaudio.setChecked(opts.include_hdaudio and self.chk_hdaudio.isEnabled())
+        self.chk_ppc.setChecked(opts.include_ppc and self.chk_ppc.isEnabled())
+        self.chk_nvapp.setChecked(opts.include_nvapp and self.chk_nvapp.isEnabled())
+        self.chk_shadowplay.setChecked(opts.include_shadowplay and self.chk_shadowplay.isEnabled())
+        self.chk_frameview.setChecked(opts.include_frameview and self.chk_frameview.isEnabled())
+        self.chk_telemetry.setChecked(opts.include_telemetry and self.chk_telemetry.isEnabled())
+
+        self.chk_clean.setChecked(opts.clean_install)
+        self.chk_no_telemetry.setChecked(opts.disable_telemetry_tasks)
+        self.chk_msi.setChecked(opts.enable_msi_mode)
+        self.chk_noreboot.setChecked(opts.no_reboot)
+        self.chk_silent.setChecked(opts.unattended_silent)
+        self.chk_no_mpo.setChecked(opts.disable_mpo)
+        self.chk_no_ansel.setChecked(opts.disable_ansel)
+        self.chk_no_hdcp.setChecked(opts.disable_hdcp)
+
+    def collect_options(self) -> NvidiaCleanstallOptions:
+        return NvidiaCleanstallOptions(
+            include_physx=self.chk_physx.isChecked(),
+            include_hdaudio=self.chk_hdaudio.isChecked(),
+            include_ppc=self.chk_ppc.isChecked(),
+            include_nvapp=self.chk_nvapp.isChecked(),
+            include_shadowplay=self.chk_shadowplay.isChecked(),
+            include_frameview=self.chk_frameview.isChecked(),
+            include_telemetry=self.chk_telemetry.isChecked(),
+            clean_install=self.chk_clean.isChecked(),
+            unattended_silent=self.chk_silent.isChecked(),
+            no_reboot=self.chk_noreboot.isChecked(),
+            disable_telemetry_tasks=self.chk_no_telemetry.isChecked(),
+            enable_msi_mode=self.chk_msi.isChecked(),
+            disable_mpo=self.chk_no_mpo.isChecked(),
+            disable_ansel=self.chk_no_ansel.isChecked(),
+            disable_hdcp=self.chk_no_hdcp.isChecked(),
+        )
+
+    def _choose_normal(self) -> None:
+        self.cleanstall_options = None
+        self.selected_mode = "normal"
+        self.accept()
+
+    def _choose_cleanstall(self) -> None:
+        self.cleanstall_options = self.collect_options()
+        self.selected_mode = "cleanstall"
+        self.accept()
+
+    def _open_driver_folder(self) -> None:
+        p = Path(self.local_exe_path)
+        try:
+            if p.exists():
+                subprocess.Popen(["explorer", "/select,", str(p)])
+            elif p.parent.is_dir():
+                subprocess.Popen(["explorer", str(p.parent)])
+        except OSError as exc:
+            QMessageBox.warning(self, "Ordner öffnen fehlgeschlagen", f"Explorer konnte nicht gestartet werden:\n{exc}")
+
+
+class AmdInstallModeDialog(QDialog):
+    """Integrierter 2-Seiten-Dialog nach AMD-Download: Direkt-Installation & Tweaker für Adrenalin/Chipsatz."""
+
+    def __init__(
+        self,
+        driver_title: str,
+        local_exe_path: str,
+        size_bytes: int = 0,
+        *,
+        is_chipset: bool = False,
+        is_web_installer: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.local_exe_path = str(local_exe_path)
+        self.is_chipset = bool(is_chipset)
+        self.is_web_installer = bool(is_web_installer)
+        self.selected_mode: str = ""
+        self.adrenalin_options: Optional[AmdAdrenalinOptions] = None
+
+        self.setWindowTitle("AMD Adrenalin & Chipsatz installieren")
+        self.setWindowIcon(create_app_icon(64))
+        self.resize(800, 440)
+        self.setMinimumSize(760, 410)
+        _apply_dialog_titlebar(self, parent)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        hdr_card = QFrame()
+        hdr_card.setObjectName("Card")
+        hc_lay = QHBoxLayout(hdr_card)
+        hc_lay.setContentsMargins(14, 10, 14, 10)
+        hc_lay.setSpacing(12)
+
+        lbl_gpu = QLabel()
+        lbl_gpu.setFixedSize(40, 40)
+        lbl_gpu.setPixmap(create_category_pixmap("System" if self.is_chipset else "Display", 38, vendor="amd"))
+        hc_lay.addWidget(lbl_gpu)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(4)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+
+        lbl_title = ElidedLabel(driver_title or "AMD Software: Adrenalin Edition (WHQL)")
+        lbl_title.setStyleSheet("font-size: 14px; font-weight: 700;")
+        lbl_title.setToolTip(driver_title or "AMD Software: Adrenalin Edition (WHQL)")
+        top_row.addWidget(lbl_title, 1)
+
+        b_amd = QLabel("AMD")
+        b_amd.setProperty("badge", "amd")
+        top_row.addWidget(b_amd)
+
+        lbl_sh = QLabel()
+        lbl_sh.setFixedSize(16, 16)
+        lbl_sh.setPixmap(create_whql_shield_pixmap(16))
+        top_row.addWidget(lbl_sh)
+
+        b_whql = QLabel("WHQL")
+        b_whql.setProperty("badge", "whql")
+        top_row.addWidget(b_whql)
+        info_col.addLayout(top_row)
+
+        exe_p = Path(self.local_exe_path)
+        sz_txt = f"  ·  {format_bytes_de(size_bytes)}" if size_bytes else ""
+        lbl_file = ElidedLabel(f"Lokale Datei: {exe_p.name}{sz_txt}")
+        lbl_file.setProperty("role", "muted")
+        lbl_file.setToolTip(self.local_exe_path)
+        info_col.addWidget(lbl_file)
+        hc_lay.addLayout(info_col, 1)
+
+        self.btn_open_dir = QPushButton("Ordner")
+        self.btn_open_dir.setProperty("variant", "ghost")
+        self.btn_open_dir.setToolTip("Treiber-Ordner im Explorer öffnen")
+        self.btn_open_dir.clicked.connect(self._open_driver_folder)
+        hc_lay.addWidget(self.btn_open_dir)
+        root.addWidget(hdr_card)
+
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_page_mode())
+        self.pages.addWidget(self._build_page_tweaker())
+        root.addWidget(self.pages, 1)
+
+        self._apply_preset(AmdAdrenalinOptions.full_direct(), self.btn_preset_full)
+
+    def _build_page_mode(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 2, 0, 0)
+        lay.setSpacing(10)
+
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(12)
+
+        card_direct = QFrame()
+        card_direct.setObjectName("Card")
+        cd_lay = QVBoxLayout(card_direct)
+        cd_lay.setContentsMargins(14, 12, 14, 12)
+        cd_lay.setSpacing(8)
+
+        cd_hdr = QHBoxLayout()
+        cd_hdr.setSpacing(6)
+        lbl_cd = QLabel("Direkt installieren & Tweaken")
+        lbl_cd.setStyleSheet("font-size: 13px; font-weight: 700;")
+        cd_hdr.addWidget(lbl_cd)
+        cd_hdr.addStretch()
+        b_rec = QLabel("Empfohlen")
+        b_rec.setProperty("badge", "amd")
+        cd_hdr.addWidget(b_rec)
+        cd_lay.addLayout(cd_hdr)
+
+        desc_direct = (
+            "• Direkte unbeaufsichtigte AMD-Chipsatz-Installation (/S)\n"
+            "• Aktualisiert alle Ryzen-/AM4-/AM5-Chipsatztreiber\n"
+            "• Nutzt die verifizierte Datei (100 % WHQL)"
+            if self.is_chipset
+            else "• Direktinstallation aus Treibwerk (Adrenalin Vollständig oder Nur Treiber)\n"
+                 "• Telemetrie aus, MSI-Modus, optional ULPS/MPO-Tweak\n"
+                 "• Nutzt die verifizierte Datei (100 % WHQL)"
+        )
+        lbl_cd_desc = QLabel(desc_direct)
+        lbl_cd_desc.setProperty("role", "muted")
+        lbl_cd_desc.setWordWrap(True)
+        cd_lay.addWidget(lbl_cd_desc)
+        cd_lay.addStretch()
+
+        self.btn_direct = QPushButton("Direkt installieren && Tweaken →")
+        self.btn_direct.setProperty("variant", "cta")
+        self.btn_direct.setMinimumHeight(36)
+        self.btn_direct.clicked.connect(lambda: self.pages.setCurrentIndex(1))
+        cd_lay.addWidget(self.btn_direct)
+        cards_row.addWidget(card_direct, 1)
+
+        card_norm = QFrame()
+        card_norm.setObjectName("Card")
+        cn_lay = QVBoxLayout(card_norm)
+        cn_lay.setContentsMargins(14, 12, 14, 12)
+        cn_lay.setSpacing(8)
+
+        cn_hdr = QHBoxLayout()
+        cn_hdr.setSpacing(6)
+        lbl_cn = QLabel("Normal installieren")
+        lbl_cn.setStyleSheet("font-size: 13px; font-weight: 700;")
+        cn_hdr.addWidget(lbl_cn)
+        cn_hdr.addStretch()
+        b_std = QLabel("Standard")
+        b_std.setProperty("badge", "muted")
+        cn_hdr.addWidget(b_std)
+        cn_lay.addLayout(cn_hdr)
+
+        lbl_cn_desc = QLabel(
+            "• Offizieller AMD Adrenalin / Chipsatz-Assistent\n"
+            "• Alle Optionen manuell im AMD-Setup wählen\n"
+            "• Mit Backup & Wiederherstellungspunkt"
+        )
+        lbl_cn_desc.setProperty("role", "muted")
+        lbl_cn_desc.setWordWrap(True)
+        cn_lay.addWidget(lbl_cn_desc)
+        cn_lay.addStretch()
+
+        self.btn_normal = QPushButton("Normal installieren")
+        self.btn_normal.setMinimumHeight(36)
+        self.btn_normal.clicked.connect(self._choose_normal)
+        cn_lay.addWidget(self.btn_normal)
+        cards_row.addWidget(card_norm, 1)
+
+        lay.addLayout(cards_row, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        self.btn_cancel = QPushButton("Abbrechen")
+        self.btn_cancel.setProperty("variant", "ghost")
+        self.btn_cancel.clicked.connect(self.reject)
+        foot.addWidget(self.btn_cancel)
+        lay.addLayout(foot)
+        return page
+
+    def _build_page_tweaker(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        lbl_pre = QLabel("Modus:")
+        lbl_pre.setProperty("role", "section")
+        preset_row.addWidget(lbl_pre)
+
+        full_lbl = "Chipsatz direkt (/S, Empfohlen)" if self.is_chipset else "Adrenalin Vollständig (Empfohlen)"
+        self.btn_preset_full = QPushButton(full_lbl)
+        self.btn_preset_driver_only = QPushButton("Nur Treiber (Clean)")
+        self.btn_preset_assistant = QPushButton("AMD-Assistent")
+        self._preset_buttons = (
+            self.btn_preset_full,
+            self.btn_preset_driver_only,
+            self.btn_preset_assistant,
+        )
+
+        self.btn_preset_full.clicked.connect(
+            lambda: self._apply_preset(AmdAdrenalinOptions.full_direct(), self.btn_preset_full)
+        )
+        self.btn_preset_driver_only.clicked.connect(
+            lambda: self._apply_preset(AmdAdrenalinOptions.driver_only(), self.btn_preset_driver_only)
+        )
+        self.btn_preset_assistant.clicked.connect(
+            lambda: self._apply_preset(AmdAdrenalinOptions.interactive(), self.btn_preset_assistant)
+        )
+
+        if self.is_chipset or self.is_web_installer:
+            self.btn_preset_driver_only.setEnabled(False)
+            self.btn_preset_driver_only.setToolTip(
+                "Nur Treiber (INF) ist nur für vollständige AMD-Adrenalin-Offline-Pakete verfügbar."
+            )
+
+        for b in self._preset_buttons:
+            b.setMinimumHeight(28)
+            preset_row.addWidget(b)
+        preset_row.addStretch()
+        lay.addLayout(preset_row)
+
+        card = QFrame()
+        card.setObjectName("Card")
+        c_lay = QHBoxLayout(card)
+        c_lay.setContentsMargins(14, 12, 14, 12)
+        c_lay.setSpacing(16)
+
+        col_l = QVBoxLayout()
+        col_l.setSpacing(6)
+        lbl_l = QLabel("Installationsverhalten")
+        lbl_l.setProperty("role", "section")
+        col_l.addWidget(lbl_l)
+
+        self.chk_hdmi_audio = QCheckBox("HDMI-Audio (Nur Treiber)")
+        self.chk_hdmi_audio.setToolTip("Installiert bei 'Nur Treiber (Clean)' zusätzlich den AMD HDMI-Audio-Treiber.")
+        self.chk_auto_reboot = QCheckBox("Neustart (-boot)")
+        self.chk_auto_reboot.setToolTip("Startet Windows nach Abschluss des AMD-Adrenalin-Setups automatisch neu (-boot).")
+        self.chk_no_telemetry = QCheckBox("AMD-Telemetrie && Aufgaben")
+        self.chk_no_telemetry.setToolTip("Deaktiviert geplante AMD-Telemetrie- und Nutzererfahrungs-Aufgaben (AUEP).")
+        for chk in (self.chk_hdmi_audio, self.chk_auto_reboot, self.chk_no_telemetry):
+            col_l.addWidget(chk)
+        col_l.addStretch()
+
+        col_r = QVBoxLayout()
+        col_r.setSpacing(6)
+        lbl_r = QLabel("AMD-Tweaks (nach Installation)")
+        lbl_r.setProperty("role", "section")
+        col_r.addWidget(lbl_r)
+
+        self.chk_msi_mode = QCheckBox("MSI-Modus (GPU-Latenz)")
+        self.chk_msi_mode.setToolTip("Aktiviert Message Signaled Interrupts (MSI) für geringere GPU-Interrupt-Latenz.")
+        self.chk_disable_ulps = QCheckBox("ULPS aus (GPU-Stabilität)")
+        self.chk_disable_ulps.setToolTip("Deaktiviert Ultra Low Power State (EnableUlps=0) für stabilere GPU-Taktraten.")
+        self.chk_disable_mpo = QCheckBox("MPO aus (Overlay-Tweak)")
+        self.chk_disable_mpo.setToolTip("Deaktiviert Multi-Plane Overlay (OverlayTestMode=5) in der Windows-DWM.")
+        for chk in (self.chk_msi_mode, self.chk_disable_ulps, self.chk_disable_mpo):
+            col_r.addWidget(chk)
+        col_r.addStretch()
+
+        c_lay.addLayout(col_l, 1)
+        c_lay.addLayout(col_r, 1)
+        lay.addWidget(card, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.btn_back = QPushButton("← Zurück")
+        self.btn_back.setProperty("variant", "ghost")
+        self.btn_back.clicked.connect(lambda: self.pages.setCurrentIndex(0))
+        foot.addWidget(self.btn_back)
+        foot.addStretch()
+
+        btn_c2 = QPushButton("Abbrechen")
+        btn_c2.setProperty("variant", "ghost")
+        btn_c2.clicked.connect(self.reject)
+        foot.addWidget(btn_c2)
+
+        self.btn_install_direct = QPushButton("Jetzt direkt installieren")
+        self.btn_install_direct.setProperty("variant", "success")
+        self.btn_install_direct.setMinimumHeight(34)
+        self.btn_install_direct.clicked.connect(self._choose_direct)
+        foot.addWidget(self.btn_install_direct)
+        lay.addLayout(foot)
+        return page
+
+    def _apply_preset(self, opts: AmdAdrenalinOptions, active_btn: QPushButton) -> None:
+        self._active_install_mode = opts.install_mode
+        for b in self._preset_buttons:
+            b.setProperty("variant", "primary" if b is active_btn else "")
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+        if self.is_chipset:
+            for chk in (
+                self.chk_hdmi_audio,
+                self.chk_auto_reboot,
+                self.chk_msi_mode,
+                self.chk_disable_ulps,
+                self.chk_disable_mpo,
+            ):
+                chk.setChecked(False)
+                chk.setEnabled(False)
+            self.chk_no_telemetry.setEnabled(True)
+            self.chk_no_telemetry.setChecked(opts.disable_amd_telemetry)
+        elif self.is_web_installer:
+            self.chk_hdmi_audio.setChecked(False)
+            self.chk_hdmi_audio.setEnabled(False)
+            self.chk_auto_reboot.setChecked(False)
+            self.chk_auto_reboot.setEnabled(False)
+            self.chk_no_telemetry.setEnabled(True)
+            self.chk_no_telemetry.setChecked(opts.disable_amd_telemetry)
+            self.chk_msi_mode.setEnabled(True)
+            self.chk_msi_mode.setChecked(opts.enable_msi_mode)
+            self.chk_disable_ulps.setEnabled(True)
+            self.chk_disable_ulps.setChecked(opts.disable_ulps)
+            self.chk_disable_mpo.setEnabled(True)
+            self.chk_disable_mpo.setChecked(opts.disable_mpo)
+        else:
+            self.chk_hdmi_audio.setEnabled(True)
+            self.chk_hdmi_audio.setChecked(opts.include_hdmi_audio)
+            self.chk_auto_reboot.setEnabled(True)
+            self.chk_auto_reboot.setChecked(opts.auto_reboot)
+            self.chk_no_telemetry.setEnabled(True)
+            self.chk_no_telemetry.setChecked(opts.disable_amd_telemetry)
+            self.chk_msi_mode.setEnabled(True)
+            self.chk_msi_mode.setChecked(opts.enable_msi_mode)
+            self.chk_disable_ulps.setEnabled(True)
+            self.chk_disable_ulps.setChecked(opts.disable_ulps)
+            self.chk_disable_mpo.setEnabled(True)
+            self.chk_disable_mpo.setChecked(opts.disable_mpo)
+
+    def collect_options(self) -> AmdAdrenalinOptions:
+        return AmdAdrenalinOptions(
+            install_mode=getattr(self, "_active_install_mode", "full_direct"),
+            include_hdmi_audio=self.chk_hdmi_audio.isChecked(),
+            auto_reboot=self.chk_auto_reboot.isChecked(),
+            enable_msi_mode=self.chk_msi_mode.isChecked(),
+            disable_ulps=self.chk_disable_ulps.isChecked(),
+            disable_mpo=self.chk_disable_mpo.isChecked(),
+            disable_amd_telemetry=self.chk_no_telemetry.isChecked(),
+        )
+
+    def _choose_normal(self) -> None:
+        self.adrenalin_options = None
+        self.selected_mode = "normal"
+        self.accept()
+
+    def _choose_direct(self) -> None:
+        self.adrenalin_options = self.collect_options()
+        self.selected_mode = "direct"
+        self.accept()
+
+    def _open_driver_folder(self) -> None:
+        p = Path(self.local_exe_path)
+        try:
+            if p.exists():
+                subprocess.Popen(["explorer", "/select,", str(p)])
+            elif p.parent.is_dir():
+                subprocess.Popen(["explorer", str(p.parent)])
+        except OSError as exc:
+            QMessageBox.warning(self, "Ordner öffnen fehlgeschlagen", f"Explorer konnte nicht gestartet werden:\n{exc}")
+
+
+class AmdDirectCenterDialog(QDialog):
+    """Universeller Direkt-Starter für AMD Software: Adrenalin Edition & Chipsatz (alle CPUs & GPUs)."""
+
+    PROFILE_ITEMS: tuple[tuple[str, str], ...] = (
+        ("auto", "Automatisch passend für dieses System (Empfohlen)"),
+        ("autodetect", "AMD Adrenalin Auto-Detect & Install (Alle CPUs, iGPUs, Chipsätze & GPUs)"),
+        ("rdna34", "AMD Adrenalin WHQL — RDNA 3/4 (RX 9000/7000) & Ryzen 8000G / AI"),
+        ("rdna12", "AMD Adrenalin WHQL — RDNA 1/2 (RX 6000/5000) & Ryzen 7000/9000 iGPU"),
+        ("vega_polaris", "AMD Adrenalin WHQL — Vega / Polaris (RX 500/400) & Ryzen 2000–5000G"),
+        ("chipset", "AMD Chipset Software (WHQL) — Alle AMD-CPUs (AM5, AM4, Threadripper)"),
+    )
+
+    def __init__(
+        self,
+        cpu_name: str,
+        gpu_summary: str,
+        installed_adrenalin: str = "",
+        installed_chipset: str = "",
+        recommended_profile: str = "autodetect",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.selected_profile: str = "auto"
+
+        self.setWindowTitle("AMD Adrenalin & Chipsatz direkt installieren")
+        self.setWindowIcon(create_app_icon(64))
+        self.resize(650, 380)
+        self.setMinimumSize(610, 350)
+        _apply_dialog_titlebar(self, parent)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        hdr = QFrame()
+        hdr.setObjectName("Card")
+        h_lay = QVBoxLayout(hdr)
+        h_lay.setContentsMargins(14, 12, 14, 12)
+        h_lay.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        lbl_t = QLabel("AMD Software: Adrenalin Edition & Chipsatz")
+        lbl_t.setStyleSheet("font-size: 14px; font-weight: 700;")
+        top.addWidget(lbl_t, 1)
+        b_amd = QLabel("AMD")
+        b_amd.setProperty("badge", "amd")
+        top.addWidget(b_amd)
+        b_whql = QLabel("WHQL")
+        b_whql.setProperty("badge", "whql")
+        top.addWidget(b_whql)
+        h_lay.addLayout(top)
+
+        self.lbl_hw_info = ElidedLabel(
+            f"CPU: {cpu_name or 'Unbekannt'}  ·  GPU: {gpu_summary or 'Keine AMD-GPU erkannt (Auto-Detect aktiv)'}"
+        )
+        self.lbl_hw_info.setProperty("role", "muted")
+        h_lay.addWidget(self.lbl_hw_info)
+
+        self.lbl_installed_info = ElidedLabel(
+            f"Installiert — Adrenalin: {installed_adrenalin or 'Nicht installiert'}  ·  "
+            f"Chipsatz: {installed_chipset or 'Nicht installiert'}"
+        )
+        self.lbl_installed_info.setProperty("role", "muted")
+        h_lay.addWidget(self.lbl_installed_info)
+        root.addWidget(hdr)
+
+        body = QFrame()
+        body.setObjectName("Card")
+        b_lay = QVBoxLayout(body)
+        b_lay.setContentsMargins(14, 12, 14, 12)
+        b_lay.setSpacing(10)
+
+        lbl_sel = QLabel("Paket / Hardware-Profil auswählen (unterstützt alle CPUs & GPUs):")
+        lbl_sel.setProperty("role", "section")
+        b_lay.addWidget(lbl_sel)
+
+        self.cmb_profile = QComboBox()
+        for key, text in self.PROFILE_ITEMS:
+            self.cmb_profile.addItem(text, key)
+        self.cmb_profile.setCurrentIndex(0)
+        b_lay.addWidget(self.cmb_profile)
+
+        rec_lbl = dict(self.PROFILE_ITEMS).get(recommended_profile, recommended_profile)
+        self.lbl_rec_hint = QLabel(f"Erkannte Empfehlung für dieses System: {rec_lbl}")
+        self.lbl_rec_hint.setProperty("role", "muted")
+        self.lbl_rec_hint.setWordWrap(True)
+        b_lay.addWidget(self.lbl_rec_hint)
+
+        self.chk_restore_point = QCheckBox("Vorher Windows-Systemwiederherstellungspunkt anlegen")
+        self.chk_restore_point.setChecked(True)
+        b_lay.addWidget(self.chk_restore_point)
+
+        self.chk_backup_driver = QCheckBox("Aktuelle OEM-Treiber vorher im Tresor sichern (SHA-256)")
+        self.chk_backup_driver.setChecked(True)
+        b_lay.addWidget(self.chk_backup_driver)
+        b_lay.addStretch()
+        root.addWidget(body, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        self.btn_cancel = QPushButton("Abbrechen")
+        self.btn_cancel.setProperty("variant", "ghost")
+        self.btn_cancel.clicked.connect(self.reject)
+        foot.addWidget(self.btn_cancel)
+
+        self.btn_start = QPushButton("Laden && direkt installieren")
+        self.btn_start.setProperty("variant", "cta")
+        self.btn_start.setMinimumHeight(34)
+        self.btn_start.clicked.connect(self._accept_selection)
+        foot.addWidget(self.btn_start)
+        root.addLayout(foot)
+
+    def _accept_selection(self) -> None:
+        self.selected_profile = str(self.cmb_profile.currentData() or "auto")
+        self.accept()
+
+
+class PortableFolderDialog(QDialog):
+    """Moderner Dialog, wenn Treibwerk.exe lose (z. B. Desktop/Downloads) gestartet wurde."""
+
+    def __init__(
+        self,
+        status: PortableFolderStatus,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.status = status
+        self.selected_target_dir: Path = status.suggested_dir
+        self.create_desktop_shortcut: bool = True
+
+        self.setWindowTitle("Treibwerk — Eigener Ordner erforderlich")
+        self.setWindowIcon(create_app_icon(64))
+        self.resize(650, 360)
+        self.setMinimumSize(610, 340)
+        _apply_dialog_titlebar(self, parent)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        hdr = QFrame()
+        hdr.setObjectName("Card")
+        h_lay = QHBoxLayout(hdr)
+        h_lay.setContentsMargins(14, 12, 14, 12)
+        h_lay.setSpacing(12)
+
+        lbl_ico = QLabel()
+        lbl_ico.setFixedSize(44, 44)
+        lbl_ico.setPixmap(create_app_icon(44).pixmap(44, 44))
+        h_lay.addWidget(lbl_ico)
+
+        h_col = QVBoxLayout()
+        h_col.setSpacing(4)
+        lbl_t = QLabel("Treibwerk benötigt einen eigenen Ordner")
+        lbl_t.setStyleSheet("font-size: 15px; font-weight: 700;")
+        h_col.addWidget(lbl_t)
+
+        lbl_reason = QLabel(
+            f"{status.reason} Damit Backups, Berichte, Downloads und das Protokoll im "
+            "portablen Ordner „Daten“ sauber zusammenbleiben, sollte Treibwerk.exe in einem "
+            "eigenen Ordner liegen."
+        )
+        lbl_reason.setProperty("role", "muted")
+        lbl_reason.setWordWrap(True)
+        h_col.addWidget(lbl_reason)
+        h_lay.addLayout(h_col, 1)
+        root.addWidget(hdr)
+
+        body = QFrame()
+        body.setObjectName("Card")
+        b_lay = QVBoxLayout(body)
+        b_lay.setContentsMargins(14, 12, 14, 12)
+        b_lay.setSpacing(10)
+
+        lbl_cur = ElidedLabel(f"Aktueller Ort: {status.exe_path}")
+        lbl_cur.setProperty("role", "muted")
+        lbl_cur.setToolTip(str(status.exe_path))
+        b_lay.addWidget(lbl_cur)
+
+        lbl_dst = QLabel("Zielordner für Treibwerk.exe & Daten:")
+        lbl_dst.setProperty("role", "section")
+        b_lay.addWidget(lbl_dst)
+
+        row_dir = QHBoxLayout()
+        row_dir.setSpacing(8)
+        self.inp_target_dir = QLineEdit(str(status.suggested_dir))
+        row_dir.addWidget(self.inp_target_dir, 1)
+
+        self.btn_browse = QPushButton("Ordner wählen…")
+        self.btn_browse.clicked.connect(self._browse_folder)
+        row_dir.addWidget(self.btn_browse)
+        b_lay.addLayout(row_dir)
+
+        self.chk_desktop_shortcut = QCheckBox("Desktop-Verknüpfung zu Treibwerk anlegen")
+        self.chk_desktop_shortcut.setChecked(True)
+        b_lay.addWidget(self.chk_desktop_shortcut)
+        b_lay.addStretch()
+        root.addWidget(body, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        self.btn_cancel = QPushButton("Abbrechen")
+        self.btn_cancel.setProperty("variant", "ghost")
+        self.btn_cancel.clicked.connect(self.reject)
+        foot.addWidget(self.btn_cancel)
+
+        self.btn_move = QPushButton("In Ordner verschieben && neu starten")
+        self.btn_move.setProperty("variant", "cta")
+        self.btn_move.setMinimumHeight(34)
+        self.btn_move.clicked.connect(self._accept_move)
+        foot.addWidget(self.btn_move)
+        root.addLayout(foot)
+
+    def _browse_folder(self) -> None:
+        picked = QFileDialog.getExistingDirectory(
+            self,
+            "Zielordner für Treibwerk wählen",
+            str(self.status.current_dir),
+        )
+        if not picked:
+            return
+        chosen = Path(picked)
+        probe = assess_portable_folder(chosen / self.status.exe_path.name)
+        if probe.needs_folder:
+            chosen = chosen / "Treibwerk"
+        self.inp_target_dir.setText(str(chosen))
+
+    def _accept_move(self) -> None:
+        raw = self.inp_target_dir.text().strip()
+        if not raw:
+            QMessageBox.warning(self, "Zielordner fehlt", "Bitte geben Sie einen gültigen Zielordner an.")
+            return
+        try:
+            target = Path(raw).resolve()
+        except OSError as exc:
+            QMessageBox.warning(self, "Ungültiger Pfad", f"Der Zielordner ist ungültig:\n{exc}")
+            return
+        if target == self.status.current_dir.resolve():
+            QMessageBox.warning(
+                self,
+                "Eigener Ordner erforderlich",
+                "Bitte wählen Sie einen eigenen Unter- oder Zielordner und nicht denselben losen Ordner.",
+            )
+            return
+        self.selected_target_dir = target
+        self.create_desktop_shortcut = self.chk_desktop_shortcut.isChecked()
+        self.accept()
+
+
+class UpToDateDevicesDialog(QDialog):
+    """Eigenständiges, frei skalier- & maximierbares Pop-Out-Fenster für alle aktuellen Gerätetreiber."""
+
+    def __init__(
+        self,
+        devices: list[DeviceInfo],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._devices: list[DeviceInfo] = list(devices)
+        self._theme_mode: str = str(getattr(parent, "theme_mode", "dark") or "dark")
+        self._filtered_devices: list[tuple[str, DeviceInfo]] = []
+
+        self.setWindowTitle("Aktuelle Gerätetreiber")
+        self.setWindowIcon(create_app_icon(64))
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+        )
+        self.resize(1060, 660)
+        self.setMinimumSize(780, 500)
+        _apply_dialog_titlebar(self, parent)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+
+        # 1. Moderne Hero-Karte (analog CleanerView)
+        hdr = QFrame()
+        hdr.setObjectName("HeroCard")
+        h_lay = QHBoxLayout(hdr)
+        h_lay.setContentsMargins(16, 12, 16, 12)
+        h_lay.setSpacing(14)
+
+        lbl_hero_ic = QLabel()
+        lbl_hero_ic.setFixedSize(40, 40)
+        lbl_hero_ic.setPixmap(create_status_circle_pixmap("ready", 40))
+        h_lay.addWidget(lbl_hero_ic, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.lbl_title = QLabel("Aktuelle Gerätetreiber (0)")
+        self.lbl_title.setStyleSheet("font-size: 16px; font-weight: 700;")
+        title_col.addWidget(self.lbl_title)
+
+        lbl_sub = ElidedLabel(
+            "Alle erkannten Hardware-Geräte mit aktuellem Treiberstand · sortier- & filterbar"
+        )
+        lbl_sub.setProperty("role", "muted")
+        lbl_sub.setStyleSheet("font-size: 12px;")
+        title_col.addWidget(lbl_sub)
+        h_lay.addLayout(title_col, 1)
+
+        chips_col = QHBoxLayout()
+        chips_col.setSpacing(6)
+        self.chip_oem = QLabel("0 OEM")
+        self.chip_oem.setProperty("role", "chip_accent")
+        chips_col.addWidget(self.chip_oem, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.chip_inbox = QLabel("0 Windows-Inbox")
+        self.chip_inbox.setProperty("role", "chip")
+        chips_col.addWidget(self.chip_inbox, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.chip_cats = QLabel("0 Kategorien")
+        self.chip_cats.setProperty("role", "chip")
+        chips_col.addWidget(self.chip_cats, 0, Qt.AlignmentFlag.AlignVCenter)
+        h_lay.addLayout(chips_col)
+        root.addWidget(hdr)
+
+        # 2. Eigene Filter- & Suchleiste
+        filter_bar = QHBoxLayout()
+        filter_bar.setSpacing(8)
+
+        self.cmb_category = QComboBox()
+        self.cmb_category.setMinimumWidth(195)
+        self.cmb_category.setMaximumWidth(235)
+        self.cmb_category.view().setMinimumWidth(270)
+        self.cmb_category.currentIndexChanged.connect(self._apply_filters)
+        filter_bar.addWidget(self.cmb_category)
+
+        self.cmb_driver_type = QComboBox()
+        self.cmb_driver_type.setMinimumWidth(165)
+        self.cmb_driver_type.addItem("Alle Treibertypen", "ALL")
+        self.cmb_driver_type.addItem("Nur OEM-Treiber", "OEM")
+        self.cmb_driver_type.addItem("Nur Windows-Inbox", "INBOX")
+        self.cmb_driver_type.currentIndexChanged.connect(self._apply_filters)
+        filter_bar.addWidget(self.cmb_driver_type)
+
+        self.inp_filter = QLineEdit()
+        self.inp_filter.setPlaceholderText("Gerät, Anbieter, .inf oder Version filtern…")
+        self.inp_filter.setClearButtonEnabled(True)
+        self.inp_filter.textChanged.connect(self._apply_filters)
+        filter_bar.addWidget(self.inp_filter, 1)
+
+        self.btn_reset_filter = QPushButton("Zurücksetzen")
+        self.btn_reset_filter.setProperty("variant", "ghost")
+        self.btn_reset_filter.setFixedHeight(30)
+        self.btn_reset_filter.setEnabled(False)
+        self.btn_reset_filter.clicked.connect(self._reset_filters)
+        filter_bar.addWidget(self.btn_reset_filter)
+        root.addLayout(filter_bar)
+
+        # 3. Aufgeräumte Tabelle (Gerät = Stretch, keine gequetschte Spalte)
+        self.tbl_devices = QTableWidget(0, 4)
+        self.tbl_devices.setHorizontalHeaderLabels(["Kategorie", "Gerät", "Aktuelle Version", "Datum & Anbieter"])
+        self.tbl_devices.verticalHeader().setVisible(False)
+        self.tbl_devices.verticalHeader().setDefaultSectionSize(38)
+        self.tbl_devices.setShowGrid(False)
+        self.tbl_devices.setAlternatingRowColors(True)
+        self.tbl_devices.setWordWrap(False)
+        self.tbl_devices.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tbl_devices.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tbl_devices.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_devices.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_devices.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.tbl_devices.setIconSize(QSize(22, 22))
+        self.tbl_devices.setSortingEnabled(True)
+        thdr = self.tbl_devices.horizontalHeader()
+        thdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        thdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        thdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        thdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.tbl_devices.setColumnWidth(0, 185)
+        self.tbl_devices.setColumnWidth(2, 155)
+        self.tbl_devices.setColumnWidth(3, 275)
+        self.tbl_devices.itemSelectionChanged.connect(self._update_selected_detail)
+        root.addWidget(self.tbl_devices, 1)
+
+        # 4. Kompakte Detail-Leiste für markierte Zeile
+        detail_card = QFrame()
+        detail_card.setObjectName("Card")
+        d_lay = QHBoxLayout(detail_card)
+        d_lay.setContentsMargins(12, 7, 12, 7)
+        d_lay.setSpacing(8)
+        self.lbl_detail = ElidedLabel("Zeile anklicken für Treiberdatei- & Geräteinstanz-Details.")
+        self.lbl_detail.setProperty("role", "muted")
+        self.lbl_detail.setStyleSheet("font-size: 11px;")
+        d_lay.addWidget(self.lbl_detail, 1)
+        root.addWidget(detail_card)
+
+        # 5. Fußzeile
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.lbl_count = QLabel("Angezeigt: 0 von 0 Gerätetreibern")
+        self.lbl_count.setProperty("role", "chip")
+        foot.addWidget(self.lbl_count)
+        foot.addStretch()
+
+        self.btn_copy_selected = QPushButton("Eintrag kopieren")
+        self.btn_copy_selected.setProperty("variant", "ghost")
+        self.btn_copy_selected.setEnabled(False)
+        self.btn_copy_selected.clicked.connect(self._copy_selected_device)
+        foot.addWidget(self.btn_copy_selected)
+
+        self.btn_close = QPushButton("Schließen")
+        self.btn_close.setProperty("variant", "primary")
+        self.btn_close.setMinimumWidth(110)
+        self.btn_close.clicked.connect(self.close)
+        foot.addWidget(self.btn_close)
+        root.addLayout(foot)
+
+        self.set_devices(self._devices)
+
+    def apply_theme(self, mode: str) -> None:
+        self._theme_mode = "light" if mode == "light" else "dark"
+        setattr(self, "_titlebar_mode", self._theme_mode)
+        apply_windows_titlebar_theme(self, self._theme_mode, use_bg_color=True)
+        self._apply_filters()
+
+    def _reset_filters(self) -> None:
+        self.cmb_category.setCurrentIndex(0)
+        self.cmb_driver_type.setCurrentIndex(0)
+        self.inp_filter.clear()
+
+    def set_devices(self, devices: list[DeviceInfo]) -> None:
+        self._devices = list(devices)
+        self.lbl_title.setText(f"Aktuelle Gerätetreiber ({len(self._devices)})")
+
+        prev_cat = self.cmb_category.currentData()
+        cats = sorted({
+            get_class_display_name_de(d.class_name, default="Sonstige")
+            for d in self._devices
+        })
+        oem_cnt = sum(1 for d in self._devices if not d.is_inbox)
+        inbox_cnt = len(self._devices) - oem_cnt
+        self.chip_oem.setText(f"{oem_cnt} OEM")
+        self.chip_inbox.setText(f"{inbox_cnt} Windows-Inbox")
+        self.chip_cats.setText(f"{len(cats)} Kategorien")
+
+        self.cmb_category.blockSignals(True)
+        self.cmb_category.clear()
+        self.cmb_category.addItem("Alle Kategorien", "")
+        for c in cats:
+            self.cmb_category.addItem(c, c)
+        if prev_cat:
+            idx = self.cmb_category.findData(prev_cat)
+            if idx >= 0:
+                self.cmb_category.setCurrentIndex(idx)
+        self.cmb_category.blockSignals(False)
+
+        self._apply_filters()
+
+    def _apply_filters(self) -> None:
+        sel_cat = str(self.cmb_category.currentData() or "")
+        sel_type = str(self.cmb_driver_type.currentData() or "ALL")
+        q = self.inp_filter.text().strip().lower()
+        has_filter = bool(sel_cat or sel_type != "ALL" or q)
+        self.btn_reset_filter.setEnabled(has_filter)
+
+        filtered: list[tuple[str, DeviceInfo]] = []
+        for dev in self._devices:
+            cls_de = get_class_display_name_de(dev.class_name, default="Sonstige")
+            if sel_cat and cls_de != sel_cat:
+                continue
+            if sel_type == "OEM" and dev.is_inbox:
+                continue
+            if sel_type == "INBOX" and not dev.is_inbox:
+                continue
+            prov = dev.driver_provider or dev.manufacturer or "-"
+            if q:
+                hay = (
+                    f"{cls_de} {dev.description} {dev.driver_version} "
+                    f"{prov} {dev.driver_name} {dev.original_inf_name}"
+                ).lower()
+                if q not in hay:
+                    continue
+            filtered.append((cls_de, dev))
+
+        self._filtered_devices = filtered
+        pal = get_palette(self._theme_mode)
+        dev_font = QFont(self.font())
+        dev_font.setWeight(QFont.Weight.Medium)
+
+        self.tbl_devices.setSortingEnabled(False)
+        self.tbl_devices.setRowCount(len(filtered))
+        for r, (cls_de, dev) in enumerate(filtered):
+            prov = dev.driver_provider or dev.manufacturer or "-"
+            tip_lines = [dev.description, f"Kategorie: {cls_de}"]
+            if dev.driver_name and dev.driver_name != "-":
+                tip_lines.append(f"Treiber: {dev.driver_name}")
+            if dev.driver_version and dev.driver_version != "-":
+                tip_lines.append(f"Version: {dev.driver_version}")
+            dt_fmt = format_date_de(dev.driver_date)
+            if dt_fmt and dt_fmt != "-":
+                tip_lines.append(f"Datum: {dt_fmt}")
+            if prov and prov not in ("-", "Unknown", "Unbekannt"):
+                tip_lines.append(f"Anbieter: {prov}")
+            if dev.instance_id:
+                tip_lines.append(f"Instanz: {dev.instance_id}")
+            tip = format_tooltip(tip_lines)
+
+            it_c = QTableWidgetItem(cls_de)
+            dev_vendor = detect_icon_vendor(dev.driver_provider, dev.manufacturer, dev.description)
+            it_c.setIcon(create_category_icon(dev.class_name, 22, vendor=dev_vendor))
+            it_c.setData(Qt.ItemDataRole.UserRole, dev)
+            it_c.setToolTip(tip)
+
+            it_dev = QTableWidgetItem(dev.description)
+            it_dev.setFont(dev_font)
+            it_dev.setForeground(QColor(pal["text"]))
+            it_dev.setToolTip(tip)
+
+            it_ver = QTableWidgetItem(dev.driver_version or "-")
+            it_ver.setForeground(QColor(pal["text_sec"] if dev.is_inbox else pal["cyan"]))
+            it_ver.setToolTip(tip)
+
+            it_dt = QTableWidgetItem(f"{dt_fmt} · {prov}")
+            it_dt.setForeground(QColor(pal["text_sec"]))
+            it_dt.setToolTip(tip)
+
+            self.tbl_devices.setItem(r, 0, it_c)
+            self.tbl_devices.setItem(r, 1, it_dev)
+            self.tbl_devices.setItem(r, 2, it_ver)
+            self.tbl_devices.setItem(r, 3, it_dt)
+        self.tbl_devices.setSortingEnabled(True)
+
+        self.lbl_count.setText(f"Angezeigt: {len(filtered)} von {len(self._devices)} Gerätetreibern")
+        self._update_selected_detail()
+
+    def _selected_device(self) -> Optional[DeviceInfo]:
+        row = self.tbl_devices.currentRow()
+        if row < 0:
+            return None
+        it = self.tbl_devices.item(row, 0)
+        if it is None:
+            return None
+        dev = it.data(Qt.ItemDataRole.UserRole)
+        return dev if isinstance(dev, DeviceInfo) else None
+
+    def _update_selected_detail(self) -> None:
+        dev = self._selected_device()
+        if dev is None:
+            self.btn_copy_selected.setEnabled(False)
+            self.lbl_detail.setText("Zeile anklicken für Treiberdatei- & Geräteinstanz-Details.")
+            self.lbl_detail.setToolTip("")
+            return
+        self.btn_copy_selected.setEnabled(True)
+        drv = dev.driver_name or "-"
+        if dev.original_inf_name and dev.original_inf_name.lower() != drv.lower():
+            drv = f"{drv} ({dev.original_inf_name})"
+        kind = "Windows-Inbox" if dev.is_inbox else "OEM-Treiber"
+        txt = f"{kind}  ·  Treiber: {drv}  ·  Instanz: {dev.instance_id or '-'}"
+        self.lbl_detail.setText(txt)
+        self.lbl_detail.setToolTip(format_tooltip(txt))
+
+    def _copy_selected_device(self) -> None:
+        dev = self._selected_device()
+        if dev is None:
+            return
+        cls_de = get_class_display_name_de(dev.class_name, default="Sonstige")
+        prov = dev.driver_provider or dev.manufacturer or "-"
+        txt = (
+            f"Gerät:     {dev.description}\n"
+            f"Kategorie: {cls_de}\n"
+            f"Version:   {dev.driver_version or '-'} ({format_date_de(dev.driver_date)})\n"
+            f"Anbieter:  {prov}\n"
+            f"Treiber:   {dev.driver_name or '-'} ({dev.original_inf_name or '-'})\n"
+            f"Instanz:   {dev.instance_id or '-'}"
+        )
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(txt)
+
+
+class DriverDetailsDialog(QDialog):
+    """Kompakter Treiberdetails-Dialog: Fokus auf momentane vs. verfügbare WHQL-Version."""
+
+    def __init__(
+        self,
+        candidate: UpdateCandidate,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.candidate = candidate
+
+        self.setWindowTitle("Treiberdetails")
+        self.setWindowIcon(create_app_icon(64))
+        self.resize(580, 355)
+        self.setMinimumSize(540, 325)
+        _apply_dialog_titlebar(self, parent)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        cls_de = get_class_display_name_de(candidate.driver_class)
+        dev_name = candidate.device_name or candidate.title or "Gerätetreiber"
+
+        # 1. Kopfkarte: Gerätename, Klasse, Quelle, WHQL
+        hdr = QFrame()
+        hdr.setObjectName("Card")
+        h_lay = QHBoxLayout(hdr)
+        h_lay.setContentsMargins(14, 10, 14, 10)
+        h_lay.setSpacing(12)
+
+        lbl_ic = QLabel()
+        lbl_ic.setFixedSize(36, 36)
+        cand_vendor = detect_icon_vendor(candidate.source, candidate.provider, candidate.device_name, candidate.title)
+        lbl_ic.setPixmap(create_category_pixmap(candidate.driver_class, 36, vendor=cand_vendor))
+        h_lay.addWidget(lbl_ic)
+
+        h_col = QVBoxLayout()
+        h_col.setSpacing(3)
+        lbl_dev = QLabel(dev_name)
+        lbl_dev.setWordWrap(True)
+        lbl_dev.setStyleSheet("font-size: 14px; font-weight: 700;")
+        h_col.addWidget(lbl_dev)
+
+        sub_row = QHBoxLayout()
+        sub_row.setSpacing(8)
+        src_disp = candidate.source
+        if "WINDOWS UPDATE" in src_disp.upper():
+            src_disp = "Windows Update"
+        elif "CATALOG" in src_disp.upper() or "KATALOG" in src_disp.upper():
+            src_disp = "Microsoft WHQL-Katalog"
+        lbl_sub = QLabel(f"{cls_de} · {src_disp}")
+        lbl_sub.setProperty("role", "muted")
+        sub_row.addWidget(lbl_sub)
+        sub_row.addStretch()
+
+        b_whql = QLabel("WHQL")
+        b_whql.setProperty("badge", "whql")
+        sub_row.addWidget(b_whql)
+        h_col.addLayout(sub_row)
+        h_lay.addLayout(h_col, 1)
+        root.addWidget(hdr)
+
+        # 2. Versionsvergleich nebeneinander (Momentan vs. Neu verfügbar)
+        cmp_row = QHBoxLayout()
+        cmp_row.setSpacing(10)
+
+        cur_card = QFrame()
+        cur_card.setObjectName("Card")
+        c_lay = QVBoxLayout(cur_card)
+        c_lay.setContentsMargins(14, 10, 14, 10)
+        c_lay.setSpacing(4)
+        lbl_ch = QLabel("Momentan installiert")
+        lbl_ch.setProperty("role", "muted")
+        lbl_ch.setStyleSheet("font-size: 11px; font-weight: 600;")
+        c_lay.addWidget(lbl_ch)
+        self.lbl_cur_ver = QLabel(candidate.current_version or "Nicht bekannt")
+        self.lbl_cur_ver.setStyleSheet("font-size: 14px; font-weight: 700;")
+        c_lay.addWidget(self.lbl_cur_ver)
+        cur_dt = format_date_de(candidate.current_date)
+        self.lbl_cur_date = QLabel(f"Datum: {cur_dt if cur_dt != '-' else 'Nicht bekannt'}")
+        self.lbl_cur_date.setProperty("role", "muted")
+        c_lay.addWidget(self.lbl_cur_date)
+        c_lay.addStretch()
+        cmp_row.addWidget(cur_card, 1)
+
+        new_card = QFrame()
+        new_card.setObjectName("Card")
+        n_lay = QVBoxLayout(new_card)
+        n_lay.setContentsMargins(14, 10, 14, 10)
+        n_lay.setSpacing(4)
+        lbl_nh = QLabel("Neu verfügbar (WHQL)")
+        lbl_nh.setProperty("role", "muted")
+        lbl_nh.setStyleSheet("font-size: 11px; font-weight: 600;")
+        n_lay.addWidget(lbl_nh)
+        pal = get_palette("light" if (parent and getattr(parent, "theme_mode", "dark") == "light") else "dark")
+        self.lbl_new_ver = QLabel(candidate.new_version or "-")
+        self.lbl_new_ver.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {pal['cyan']};")
+        n_lay.addWidget(self.lbl_new_ver)
+        new_dt = format_date_de(candidate.new_date)
+        sz_txt = format_bytes_de(candidate.size_bytes) if candidate.size_bytes else "-"
+        self.lbl_new_meta = QLabel(f"Datum: {new_dt}  ·  Größe: {sz_txt}")
+        self.lbl_new_meta.setProperty("role", "muted")
+        n_lay.addWidget(self.lbl_new_meta)
+        n_lay.addStretch()
+        cmp_row.addWidget(new_card, 1)
+        root.addLayout(cmp_row)
+
+        # 3. Kompakte Metadaten-Karte (alle Zeilen voll lesbar, ohne Abschneiden)
+        meta_parts: list[str] = []
+        if candidate.provider:
+            meta_parts.append(f"Anbieter: {candidate.provider}")
+        if candidate.title and candidate.title != dev_name:
+            meta_parts.append(f"Paket: {candidate.title}")
+        if candidate.matched_hwid:
+            meta_parts.append(f"Hardware-ID: {candidate.matched_hwid}")
+        if not meta_parts:
+            meta_parts.append(f"Quelle: {candidate.source}")
+
+        meta_card = QFrame()
+        meta_card.setObjectName("Card")
+        m_lay = QVBoxLayout(meta_card)
+        m_lay.setContentsMargins(14, 10, 14, 10)
+        m_lay.setSpacing(4)
+        self.meta_labels: list[QLabel] = []
+        for line_txt in meta_parts:
+            lbl_m = QLabel(line_txt)
+            lbl_m.setProperty("role", "muted")
+            lbl_m.setWordWrap(True)
+            lbl_m.setStyleSheet("font-size: 11px;")
+            lbl_m.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            m_lay.addWidget(lbl_m)
+            self.meta_labels.append(lbl_m)
+        self.lbl_meta = self.meta_labels[0]
+        root.addWidget(meta_card)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        self.btn_close = QPushButton("Schließen")
+        self.btn_close.setProperty("variant", "primary")
+        self.btn_close.clicked.connect(self.accept)
+        foot.addWidget(self.btn_close)
+        root.addLayout(foot)

@@ -1,0 +1,34 @@
+# Portables Datenverzeichnis & lokale Laufzeitdaten
+Daten/
+*.db
+*.db-wal
+*.db-shm
+
+# Kompilierte Binaries & Installer-Artefakte
+Treibwerk-Setup.exe
+Treibwerk-Setup.exe.sha256
+Treibwerk.exe
+_internal/
+
+# Python & PyInstaller Build-Artefakte
+__pycache__/
+*.py[cod]
+*$py.class
+Quellcode/build/
+Quellcode/dist/
+Quellcode/*.spec
+Quellcode/assets/treibwerk_payload.zip
+Quellcode/assets/treibwerk.ico
+.pytest_cache/
+.venv/
+venv/
+
+# IDE & Betriebssystem
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+*.log
+*.part
+*.tmp
