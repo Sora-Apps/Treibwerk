@@ -771,7 +771,17 @@ def install_verified_vendor_exe(
             want_id = item.candidate.device_instance_id.upper()
             targets = [d for d in system_devices if d.instance_id.upper() == want_id]
         elif expected_vendor == "NVIDIA":
-            targets = [d for d in system_devices if d.class_name.lower() == "display" and "NVIDIA" in d.description.upper()]
+            targets = [
+                d for d in system_devices
+                if (
+                    d.class_name.lower() == "display"
+                    or any("CC_0300" in h.upper() or "CC_0302" in h.upper() for h in (d.hardware_ids + d.compatible_ids))
+                )
+                and (
+                    "NVIDIA" in d.description.upper()
+                    or any("VEN_10DE" in h.upper() for h in (d.hardware_ids + d.compatible_ids + [d.instance_id]))
+                )
+            ]
         elif expected_vendor == "AMD":
             targets = [
                 d for d in system_devices

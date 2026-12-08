@@ -2,6 +2,13 @@
 
 Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/lang/de/) dokumentiert.
 
+## [1.4.1] - 2026-12-08
+
+### Behoben & Verbessert
+- **Kritischer `.cab`-Hotfix (Microsoft Update Catalog):** Falsch-positive Blockade (`Unsicherer CAB-Eintrag mit Laufwerkspfad`) beim Entpacken von Microsoft-Update-Catalog-`.cab`-Treiberpaketen behoben, die durch den `<cab_pfad>:`-Prefix von `expand.exe -D` verursacht wurde — echter Path-Traversal- und Laufwerkspfad-Schutz bleibt vollständig aktiv.
+- **Grafiktreiber-Erkennung ohne installierten Treiber (NVIDIA, AMD & Intel):** Grafikkarten, die nach einer Deinstallation als *Microsoft Basic Display Adapter* oder unbekannter VGA-Controller (Code 28, `CC_0300`/`CC_0302`) laufen, werden nun über ihre PCI-Hardware-ID (`VEN_10DE` / `VEN_1002` / `VEN_8086`) eindeutig identifiziert, mit dem echten GPU-Modellnamen angezeigt und direkt vom Hersteller (NVIDIA Game Ready/Studio, AMD Adrenalin, Intel DSA) wieder angeboten — auch bei verbliebenen Registry-Resten oder getrennten Geistergeräten.
+- **Portabel-Standardordner auf dem Desktop:** Im Setup-Assistenten (`Treibwerk-Setup.exe`) verwendet der Modus *Nur Portabel* nun standardmäßig `<Desktop>\Treibwerk` (inkl. OneDrive-Desktop-Unterstützung) als Zielordner.
+
 ## [1.4.0] - 2026-12-08
 
 ### Neu

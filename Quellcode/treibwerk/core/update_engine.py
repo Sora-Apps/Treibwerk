@@ -487,10 +487,19 @@ def _is_candidate_newer_for_vendor_device(device: DeviceInfo, cand: UpdateCandid
     src_up = (cand.source or "").upper()
     new_ver = (cand.new_version or "").strip()
     new_date = (cand.new_date or "").strip()
+    is_no_vendor_driver = (
+        device.is_inbox
+        or device.driver_date == "2006-06-21"
+        or not device.driver_version
+        or device.problem_code == 28
+        or "microsoft" in (device.driver_provider or "").lower()
+    )
 
     if "NVIDIA DIREKT" in src_up:
         from treibwerk.core.vendor_drivers import windows_ver_to_nvidia_ver
 
+        if is_no_vendor_driver:
+            return bool(new_ver)
         is_nv_oem = (not device.is_inbox) and (
             "nvidia" in (device.driver_provider or "").lower() or not device.driver_provider
         )
@@ -503,26 +512,24 @@ def _is_candidate_newer_for_vendor_device(device: DeviceInfo, cand: UpdateCandid
             if cur_d and new_d and new_d < cur_d:
                 return False
             return True
-        if device.is_inbox or device.driver_date == "2006-06-21":
-            return bool(new_ver)
         return is_candidate_newer_for_device(device, new_ver, new_date)
 
     if "AMD DIREKT" in src_up and (cand.driver_class or "").lower() == "display":
+        if is_no_vendor_driver:
+            return bool(new_ver)
         cur_adrenalin = (cand.current_version or "").strip()
         is_wddm_dev = bool(re.match(r"^(?:2\d|3\d)\.\d+\.\d{4,}", (device.driver_version or "").strip()))
         is_marketing_new = bool(re.fullmatch(r"\d{2}\.\d{1,2}\.\d{1,2}", new_ver))
         if is_wddm_dev and is_marketing_new:
             if cur_adrenalin and re.fullmatch(r"\d{2}\.\d{1,2}\.\d{1,2}", cur_adrenalin):
                 return parse_version_tuple(new_ver) > parse_version_tuple(cur_adrenalin)
-            if device.is_inbox or device.driver_date == "2006-06-21":
-                return True
             cur_d = parse_any_date(device.driver_date)
             new_d = parse_any_date(new_date)
             if cur_d and new_d:
                 return new_d > cur_d
             return True
 
-    if "INTEL DIREKT" in src_up and (device.is_inbox or device.driver_date == "2006-06-21"):
+    if "INTEL DIREKT" in src_up and is_no_vendor_driver:
         return bool(new_ver)
 
     return is_candidate_newer_for_device(device, new_ver, new_date)
@@ -568,6 +575,13 @@ def _is_driver_already_installed_indexed(
         if exact_match:
             if not _is_candidate_newer_for_vendor_device(dev, cand):
                 return True
+            if dev.is_connected and (
+                dev.is_inbox
+                or not dev.driver_version
+                or dev.problem_code == 28
+                or "microsoft" in (dev.driver_provider or "").lower()
+            ):
+                return False
             continue
 
         if cand_base and cand_base in dev_bases and dev.driver_name and dev.driver_name.lower().startswith("oem"):

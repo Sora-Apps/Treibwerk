@@ -31,7 +31,7 @@ from treibwerk.core.installer import (
     unregister_windows_uninstall_entry,
     validate_target_dir,
 )
-from treibwerk.core.portable_guard import assess_portable_folder
+from treibwerk.core.portable_guard import assess_portable_folder, get_user_desktop_dir
 from treibwerk.ui.installer_dialog import InstallerWizardDialog, UninstallDialog
 
 TEST_REG_SUBKEY = r"Software\Treibwerk_UnitTest_Uninstall"
@@ -86,7 +86,9 @@ class TestInstallerCoreAndUi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             p_dir = default_portable_dir(tmp_path / "Treibwerk-Setup.exe")
-            self.assertEqual(p_dir, Path.home() / "Treibwerk")
+            self.assertEqual(p_dir, get_user_desktop_dir() / "Treibwerk")
+            ok_port, _, _ = validate_target_dir(p_dir, InstallMode.PORTABLE)
+            self.assertTrue(ok_port)
 
             evil_zip = tmp_path / "evil.zip"
             with zipfile.ZipFile(evil_zip, "w") as zf:

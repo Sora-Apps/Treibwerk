@@ -666,6 +666,155 @@ class TestVendorDrivers(unittest.TestCase):
                 self.assertIn("SHA-1", str(ctx.exception))
                 self.assertFalse((Path(td) / "vendor_intel-sha1-test" / "test_intel.exe").exists())
 
+    def test_uninstalled_gpu_basic_display_adapter_and_code28_recovery(self) -> None:
+        from treibwerk.core.update_engine import deduplicate_and_select_newest_candidates
+        from treibwerk.models import DriverPackage
+
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        prod_table = [
+            ("GeForce RTX 4080", "127", "999"),
+            ("GeForce RTX 4080 Laptop GPU", "129", "1005"),
+            ("GeForce GTX 1080", "101", "815"),
+        ]
+        nv_payload = {
+            "IDS": [
+                {
+                    "downloadInfo": {
+                        "ID": "99",
+                        "Version": "621.47",
+                        "IsWHQL": "1",
+                        "IsBeta": "0",
+                        "ReleaseDateTime": "2026 Dezember 1",
+                        "DownloadURL": "https://de.download.nvidia.com/Windows/621.47/621.47-desktop-win10-win11-64bit-international-dch-whql.exe",
+                    }
+                }
+            ]
+        }
+
+        # 1. NVIDIA RTX 4080 als Microsoft Basic Display Adapter + getrenntes Geistergerät mit altem oem99.inf
+        inv_nv = SystemInventory()
+        inv_nv.connected_devices = [
+            DeviceInfo(
+                instance_id=r"PCI\VEN_10DE&DEV_2704&SUBSYS_F2961569&REV_A1\4&1234&0&08",
+                description="Microsoft Basic Display Adapter",
+                class_name="Display",
+                class_guid="{4d36e968-e325-11ce-bfc1-08002be10318}",
+                manufacturer="Microsoft",
+                status="Started",
+                driver_name="display.inf",
+                driver_provider="Microsoft",
+                driver_version="10.0.26100.1",
+                driver_date="2006-06-21",
+                is_inbox=True,
+                hardware_ids=[
+                    r"PCI\VEN_10DE&DEV_2704&SUBSYS_F2961569&REV_A1",
+                    r"PCI\VEN_10DE&DEV_2704&SUBSYS_F2961569",
+                    r"PCI\VEN_10DE&DEV_2704&CC_030000",
+                ],
+            )
+        ]
+        inv_nv.disconnected_devices = [
+            DeviceInfo(
+                instance_id=r"PCI\VEN_10DE&DEV_2704&SUBSYS_F2961569&REV_A1\OLD_GHOST",
+                description="NVIDIA GeForce RTX 4080",
+                class_name="Display",
+                class_guid="",
+                manufacturer="NVIDIA",
+                status="Disconnected",
+                is_connected=False,
+                driver_name="oem99.inf",
+                driver_provider="NVIDIA",
+                driver_version="32.0.16.2147",
+                driver_date="2026-12-01",
+                is_inbox=False,
+                hardware_ids=[r"PCI\VEN_10DE&DEV_2704&SUBSYS_F2961569"],
+            )
+        ]
+        inv_nv.oem_packages = [
+            DriverPackage(
+                published_name="oem99.inf",
+                original_name="nv_dispig.inf",
+                provider_name="NVIDIA",
+                class_name="Display",
+                class_guid="",
+                driver_version="32.0.16.2147",
+                driver_date="2026-12-01",
+            )
+        ]
+
+        with patch("treibwerk.core.vendor_drivers._fetch_nvidia_product_table", return_value=prod_table), \
+             patch("urllib.request.urlopen", return_value=_Resp(json.dumps(nv_payload).encode("utf-8"))):
+            nv_cands, _ = search_nvidia_direct_updates(inv_nv)
+        self.assertEqual(len(nv_cands), 1)
+        self.assertEqual(nv_cands[0].device_name, "NVIDIA GeForce RTX 4080")
+        self.assertEqual(nv_cands[0].new_version, "621.47")
+        dedup_nv = deduplicate_and_select_newest_candidates(nv_cands, inventory=inv_nv)
+        self.assertEqual(len(dedup_nv), 1)
+
+        # 2. NVIDIA Pascal GTX 1080 als Microsoft Basic Display Adapter -> matcht GTX 1080 (R580), nicht RTX 4080
+        m_pascal = match_nvidia_gpu_ids(
+            "Microsoft Basic Display Adapter",
+            prod_table,
+            hardware_ids=[r"PCI\VEN_10DE&DEV_1B80&SUBSYS_00000000"],
+        )
+        self.assertEqual(m_pascal, ("GeForce GTX 1080", "101", "815"))
+
+        # 3. Unbekannte künftige NVIDIA PCI-ID mit Code 28 (OtherHardware, CC_030000): Desktop vs. Laptop
+        m_unknown_desk = match_nvidia_gpu_ids(
+            "Videocontroller (VGA-kompatibel)",
+            prod_table,
+            hardware_ids=[r"PCI\VEN_10DE&DEV_2F99&CC_030000"],
+            is_mobile=False,
+        )
+        self.assertEqual(m_unknown_desk, ("GeForce RTX 4080", "127", "999"))
+        m_unknown_lap = match_nvidia_gpu_ids(
+            "Videocontroller (VGA-kompatibel)",
+            prod_table,
+            hardware_ids=[r"PCI\VEN_10DE&DEV_2F99&CC_030000"],
+            is_mobile=True,
+        )
+        self.assertEqual(m_unknown_lap, ("GeForce RTX 4080 Laptop GPU", "129", "1005"))
+
+        # 4. AMD Radeon RX 7900 XTX als Microsoft Basic Display Adapter mit verbliebenem Registry-Rest
+        inv_amd = SystemInventory()
+        inv_amd.connected_devices = [
+            DeviceInfo(
+                instance_id=r"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002&REV_C8\6&1111&0&00",
+                description="Microsoft Basic Display Adapter",
+                class_name="Display",
+                class_guid="",
+                manufacturer="Microsoft",
+                status="Started",
+                driver_name="display.inf",
+                driver_provider="Microsoft",
+                driver_version="10.0.26100.1",
+                driver_date="2006-06-21",
+                is_inbox=True,
+                hardware_ids=[r"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002", r"PCI\VEN_1002&DEV_744C&CC_030000"],
+            )
+        ]
+        amd_html = (
+            '<div><strong>Release Date</strong><p>2026-12-01</p>'
+            '<a href="https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.1.1-win10-win11-dec.exe">DL</a></div>'
+        )
+        with patch("treibwerk.core.vendor_drivers._get_installed_amd_software_versions", return_value={"gpu": "26.1.1"}), \
+             patch("treibwerk.core.vendor_drivers._get_installed_amd_software_dates", return_value={"gpu": "2026-12-01"}), \
+             patch("treibwerk.core.vendor_drivers._detect_amd_chipset_url", return_value=None), \
+             patch("treibwerk.core.vendor_drivers._head_metadata", return_value=(750000000, "2026-12-01")), \
+             patch("urllib.request.urlopen", return_value=_Resp(amd_html.encode("utf-8"))):
+            amd_cands, _ = search_amd_direct_updates(inv_amd)
+        self.assertEqual(len(amd_cands), 1)
+        self.assertEqual(amd_cands[0].device_name, "AMD Radeon RX 7900 XTX")
+        self.assertEqual(amd_cands[0].new_version, "26.1.1")
+        dedup_amd = deduplicate_and_select_newest_candidates(amd_cands, inventory=inv_amd)
+        self.assertEqual(len(dedup_amd), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

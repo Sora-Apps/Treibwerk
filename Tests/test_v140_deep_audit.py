@@ -548,6 +548,48 @@ class TestV140DeepAudit(unittest.TestCase):
                 prepare_relocated_portable_folder(src_exe, data_sub)
             self.assertFalse(data_sub.exists())
 
+    def test_extract_cab_real_archive_and_traversal_blocking(self) -> None:
+        import subprocess
+        from treibwerk.core.preflight_verifier import _extract_cab
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "driver.inf").write_text('[Version]\nSignature="$Windows NT$"\n', encoding="utf-8")
+            (p / "driver.sys").write_bytes(b"MZ" + b"\x00" * 64)
+            ddf = p / "pkg.ddf"
+            ddf.write_text(
+                f""".OPTION EXPLICIT
+.Set CabinetNameTemplate=test_pkg.cab
+.Set DiskDirectory1={p}
+.Set Cabinet=on
+.Set Compress=on
+"{p / 'driver.inf'}" driver.inf
+"{p / 'driver.sys'}" driver.sys
+""",
+                encoding="ascii",
+            )
+            mk = subprocess.run(["makecab.exe", "/F", str(ddf)], capture_output=True, text=True)
+            self.assertEqual(mk.returncode, 0, mk.stderr or mk.stdout)
+            cab = p / "test_pkg.cab"
+            self.assertTrue(cab.is_file())
+
+            out_dir = p / "extracted"
+            _extract_cab(cab, out_dir)
+            self.assertTrue((out_dir / "driver.inf").is_file())
+            self.assertTrue((out_dir / "driver.sys").is_file())
+
+            # Echte bösartige Pfade (mit und ohne <cab_pfad>:-Prefix) müssen blockiert bleiben
+            cab_res = cab.resolve()
+            bad_outputs = [
+                f"{cab_res}: ..\\evil.sys\n",
+                f"{cab_res}: C:\\Windows\\evil.sys\n",
+                f"{cab_res}: \\Windows\\evil.sys\n",
+            ]
+            for bad_out in bad_outputs:
+                with patch("treibwerk.core.preflight_verifier.run_cmd", return_value=(0, bad_out, "")):
+                    with self.assertRaises(ValueError):
+                        _extract_cab(cab, p / "bad_out")
+
 
 if __name__ == "__main__":
     unittest.main()

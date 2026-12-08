@@ -33,6 +33,7 @@ from typing import Callable, Optional
 _ORIG_URLOPEN = urllib.request.urlopen
 
 from treibwerk.config import get_staging_dir
+from treibwerk.core.hardware_id_resolver import resolve_pci_gpu_name
 from treibwerk.core.pe_hvci_analyzer import analyze_pe_binary
 from treibwerk.core.scanner import SystemInventory
 from treibwerk.core.whql_crypto import verify_file_whql_signature
@@ -273,49 +274,158 @@ def _normalize_gpu_name(name: str) -> str:
     return s
 
 
-def match_nvidia_gpu_ids(gpu_description: str, product_table: list[tuple[str, str, str]]) -> Optional[tuple[str, str, str]]:
-    """Ordnet einen Windows-Gerätenamen wie 'NVIDIA GeForce RTX 4080' exakt (Name, psid, pfid) zu."""
-    clean = _normalize_gpu_name(gpu_description).lower()
-    if not clean:
+_GENERIC_GPU_DESC_MARKERS = (
+    "microsoft basic display",
+    "basic display adapter",
+    "standard-vga",
+    "standard vga",
+    "videocontroller",
+    "video controller",
+    "vga-kompatibel",
+    "vga compatible",
+    "3d-videocontroller",
+    "3d video controller",
+    "unbekanntes gerät",
+    "unknown device",
+)
+
+
+def _is_generic_gpu_description(description: str) -> bool:
+    """Erkennt generische Windows-Platzhalternamen für Grafikkarten ohne installierten Herstellertreiber."""
+    low = (description or "").strip().lower()
+    if not low:
+        return True
+    return any(marker in low for marker in _GENERIC_GPU_DESC_MARKERS)
+
+
+def _is_display_or_vga_gpu(device: DeviceInfo) -> bool:
+    """Erkennt sowohl aktive Display-Adapter als auch Code-28-Grafikkarten (PCI-Klasse 0300/0302)."""
+    if (device.class_name or "").strip().lower() == "display":
+        return True
+    for h in (device.hardware_ids + device.compatible_ids):
+        hu = (h or "").upper()
+        if "CC_0300" in hu or "CC_0302" in hu:
+            return True
+    return False
+
+
+def _is_mobile_system(inventory: Optional[SystemInventory]) -> bool:
+    """Prüft anhand eines vorhandenen Akkus, ob es sich um ein Notebook/Mobile-System handelt."""
+    if inventory is None:
+        return False
+    for d in inventory.connected_devices:
+        if (d.class_name or "").strip().lower() == "battery":
+            return True
+        if any("PNP0C0A" in (h or "").upper() for h in (d.hardware_ids + [d.instance_id])):
+            return True
+    return False
+
+
+def _find_table_entry(
+    product_table: list[tuple[str, str, str]],
+    preferred_names: tuple[str, ...],
+) -> Optional[tuple[str, str, str]]:
+    for target in preferred_names:
+        tl = target.lower()
+        for name, psid, pfid in product_table:
+            if name.lower() == tl:
+                return name, psid, pfid
+    return None
+
+
+def match_nvidia_gpu_ids(
+    gpu_description: str,
+    product_table: list[tuple[str, str, str]],
+    hardware_ids: Optional[list[str]] = None,
+    is_mobile: bool = False,
+) -> Optional[tuple[str, str, str]]:
+    """Ordnet einen Windows-Gerätenamen wie 'NVIDIA GeForce RTX 4080' (oder PCI-HWID) exakt (Name, psid, pfid) zu."""
+
+    def _match_by_name(desc: str) -> Optional[tuple[str, str, str]]:
+        clean = _normalize_gpu_name(desc).lower()
+        if not clean:
+            return None
+
+        # 1. Exakter Treffer
+        for name, psid, pfid in product_table:
+            if name.lower() == clean:
+                return name, psid, pfid
+
+        # 2. Notebook/Laptop-Schreibweise & VRAM-Suffixe normalisieren ("Laptop GPU" <-> "Notebooks", "Max-Q", "6GB")
+        is_lap = any(k in clean for k in ("laptop", "notebook", "mobile", "max-q"))
+        clean_base = re.sub(r"\(\s*(?:laptop gpu|laptop|notebook|notebooks|mobile|max-q)\s*\)", "", clean)
+        clean_base = re.sub(r"\b(?:laptop gpu|laptop|notebook|notebooks|mobile|max-q|\d+\s*gb)\b", "", clean_base)
+        clean_base = re.sub(r"\s+", " ", clean_base).strip()
+
+        candidates: list[tuple[int, str, str, str]] = []
+        for name, psid, pfid in product_table:
+            nl = name.lower()
+            n_is_laptop = any(k in nl for k in ("laptop", "notebook", "mobile"))
+            if is_lap != n_is_laptop:
+                continue
+            nl_base = re.sub(r"\(\s*(?:laptop gpu|laptop|notebook|notebooks|mobile)\s*\)", "", nl)
+            nl_base = re.sub(r"\b(?:laptop gpu|laptop|notebook|notebooks|mobile)\b", "", nl_base)
+            nl_base = re.sub(r"\s+", " ", nl_base).strip()
+            if nl == clean_base or clean_base == nl_base:
+                return name, psid, pfid
+            if clean_base and clean_base in nl:
+                candidates.append((len(nl) - len(clean_base), name, psid, pfid))
+
+        if candidates:
+            candidates.sort(key=lambda x: x[0])
+            _, name, psid, pfid = candidates[0]
+            return name, psid, pfid
+
+        # 3. Fallback für gängige aktuelle RTX-Serien (Desktop vs. Laptop)
+        if "rtx 40" in clean:
+            names = ("GeForce RTX 4080 Laptop GPU",) if is_lap else ("GeForce RTX 4080",)
+            hit = _find_table_entry(product_table, names)
+            if hit:
+                return hit
+            return ("GeForce RTX 4080 Laptop GPU", "129", "1005") if is_lap else ("GeForce RTX 4080", "127", "999")
+        if "rtx 50" in clean:
+            names = ("GeForce RTX 5080 Laptop GPU",) if is_lap else ("GeForce RTX 5080",)
+            hit = _find_table_entry(product_table, names)
+            if hit:
+                return hit
+            return ("GeForce RTX 5080 Laptop GPU", "132", "1075") if is_lap else ("GeForce RTX 5080", "131", "1064")
+        if "rtx 30" in clean:
+            names = ("GeForce RTX 3080 Laptop GPU",) if is_lap else ("GeForce RTX 3080",)
+            hit = _find_table_entry(product_table, names)
+            if hit:
+                return hit
+            return ("GeForce RTX 3080 Laptop GPU", "121", "938") if is_lap else ("GeForce RTX 3080", "120", "930")
         return None
 
-    # 1. Exakter Treffer
-    for name, psid, pfid in product_table:
-        if name.lower() == clean:
-            return name, psid, pfid
+    if not _is_generic_gpu_description(gpu_description):
+        direct_hit = _match_by_name(gpu_description)
+        if direct_hit:
+            return direct_hit
 
-    # 2. Notebook/Laptop-Schreibweise & VRAM-Suffixe normalisieren ("Laptop GPU" <-> "Notebooks", "Max-Q", "6GB")
-    is_laptop = any(k in clean for k in ("laptop", "notebook", "mobile", "max-q"))
-    clean_base = re.sub(r"\(\s*(?:laptop gpu|laptop|notebook|notebooks|mobile|max-q)\s*\)", "", clean)
-    clean_base = re.sub(r"\b(?:laptop gpu|laptop|notebook|notebooks|mobile|max-q|\d+\s*gb)\b", "", clean_base)
-    clean_base = re.sub(r"\s+", " ", clean_base).strip()
+    if hardware_ids:
+        ven, dev_hex, resolved_name = resolve_pci_gpu_name(hardware_ids)
+        if ven == "10DE":
+            if resolved_name:
+                res_hit = _match_by_name(resolved_name)
+                if res_hit:
+                    return res_hit
+            # Architektur-Fallback anhand der PCI-Device-ID (R580 Maxwell/Pascal vs. aktueller DCH-Zweig)
+            try:
+                dev_int = int(dev_hex, 16)
+            except ValueError:
+                dev_int = 0
+            if 0x1300 <= dev_int < 0x1E00:
+                pref = ("GeForce GTX 1080 (Notebooks)", "GeForce GTX 1080 Laptop GPU") if is_mobile else ("GeForce GTX 1080",)
+                hit = _find_table_entry(product_table, pref)
+                if hit:
+                    return hit
+                return ("GeForce GTX 1080 (Notebooks)", "102", "822") if is_mobile else ("GeForce GTX 1080", "101", "815")
+            pref = ("GeForce RTX 4080 Laptop GPU",) if is_mobile else ("GeForce RTX 4080",)
+            hit = _find_table_entry(product_table, pref)
+            if hit:
+                return hit
+            return ("GeForce RTX 4080 Laptop GPU", "129", "1005") if is_mobile else ("GeForce RTX 4080", "127", "999")
 
-    candidates: list[tuple[int, str, str, str]] = []
-    for name, psid, pfid in product_table:
-        nl = name.lower()
-        n_is_laptop = any(k in nl for k in ("laptop", "notebook", "mobile"))
-        if is_laptop != n_is_laptop:
-            continue
-        nl_base = re.sub(r"\(\s*(?:laptop gpu|laptop|notebook|notebooks|mobile)\s*\)", "", nl)
-        nl_base = re.sub(r"\b(?:laptop gpu|laptop|notebook|notebooks|mobile)\b", "", nl_base)
-        nl_base = re.sub(r"\s+", " ", nl_base).strip()
-        if nl == clean_base or clean_base == nl_base:
-            return name, psid, pfid
-        if clean_base and clean_base in nl:
-            candidates.append((len(nl) - len(clean_base), name, psid, pfid))
-
-    if candidates:
-        candidates.sort(key=lambda x: x[0])
-        _, name, psid, pfid = candidates[0]
-        return name, psid, pfid
-
-    # 3. Fallback für gängige aktuelle RTX-Serien (Desktop vs. Laptop)
-    if "rtx 40" in clean:
-        return ("GeForce RTX 4080 Laptop GPU", "128", "995") if is_laptop else ("GeForce RTX 4080", "127", "985")
-    if "rtx 50" in clean:
-        return ("GeForce RTX 5080 Laptop GPU", "132", "1075") if is_laptop else ("GeForce RTX 5080", "131", "1064")
-    if "rtx 30" in clean:
-        return ("GeForce RTX 3080 Laptop GPU", "121", "938") if is_laptop else ("GeForce RTX 3080", "120", "930")
     return None
 
 
@@ -344,11 +454,13 @@ def search_nvidia_direct_updates(
     """Sucht für erkannte NVIDIA-Grafikkarten direkt bei NVIDIA nach den neuesten WHQL-Treibern."""
     nvidia_gpus = [
         d for d in inventory.connected_devices
-        if d.class_name.lower() == "display"
-        and any("VEN_10DE" in h.upper() for h in (d.hardware_ids + [d.instance_id]))
+        if _is_display_or_vga_gpu(d)
+        and any("VEN_10DE" in h.upper() for h in (d.hardware_ids + d.compatible_ids + [d.instance_id]))
     ]
     if not nvidia_gpus:
         return [], "Keine NVIDIA-Grafikkarte erkannt."
+
+    is_mobile = _is_mobile_system(inventory)
 
     branch = normalize_nvidia_driver_branch(driver_branch)
     branch_label = nvidia_branch_label_de(branch)
@@ -387,12 +499,33 @@ def search_nvidia_direct_updates(
         inst_key = (gpu.instance_id or "").upper()
         if inst_key and inst_key in seen_gpu_ids:
             continue
-        matched = match_nvidia_gpu_ids(gpu.description, prod_table)
+        gpu_ids = gpu.hardware_ids + gpu.compatible_ids + ([gpu.instance_id] if gpu.instance_id else [])
+        matched = match_nvidia_gpu_ids(
+            gpu.description,
+            prod_table,
+            hardware_ids=gpu_ids,
+            is_mobile=is_mobile,
+        )
         if not matched:
             continue
         model_name, psid, pfid = matched
-        is_nv_oem = (not gpu.is_inbox) and ("nvidia" in (gpu.driver_provider or "").lower() or not gpu.driver_provider)
+        is_no_nv_driver = (
+            gpu.is_inbox
+            or gpu.problem_code == 28
+            or not gpu.driver_version
+            or ("microsoft" in (gpu.driver_provider or "").lower())
+        )
+        is_nv_oem = (not is_no_nv_driver) and ("nvidia" in (gpu.driver_provider or "").lower() or not gpu.driver_provider)
         cur_nv_ver = windows_ver_to_nvidia_ver(gpu.driver_version) if is_nv_oem else ""
+
+        _, dev_hex, resolved_gpu_name = resolve_pci_gpu_name(gpu.hardware_ids, gpu.compatible_ids, gpu.instance_id)
+        if _is_generic_gpu_description(gpu.description):
+            dev_display_name = (
+                resolved_gpu_name
+                or (f"NVIDIA Grafikkarte (PCI 10DE:{dev_hex})" if dev_hex else f"NVIDIA {model_name}")
+            )
+        else:
+            dev_display_name = gpu.description
 
         effective_branch = branch
         fallback_note = ""
@@ -437,19 +570,22 @@ def search_nvidia_direct_updates(
         )
         size_b = _parse_size_string_to_bytes(di.get("DownloadURLFileSize") or "")
         drv_name = urllib.parse.unquote(di.get("NameLocalized") or di.get("Name") or default_name)
-        status_note = f"Neuerer offizieller NVIDIA {eff_label}-WHQL-Treiber verfügbar ({cur_nv_ver} -> {new_ver})."
+        if not cur_nv_ver:
+            status_note = f"Kein NVIDIA-Treiber installiert ({gpu.description}) -> offizieller {eff_label}-WHQL-Treiber {new_ver} verfügbar."
+        else:
+            status_note = f"Neuerer offizieller NVIDIA {eff_label}-WHQL-Treiber verfügbar ({cur_nv_ver} -> {new_ver})."
 
         candidates.append(
             UpdateCandidate(
                 update_id=f"nvidia-whql-{effective_branch}-{di.get('ID') or new_ver}",
                 title=f"{drv_name} {new_ver} ({eff_label} · WHQL)",
                 source="NVIDIA Direkt (WHQL)",
-                device_name=gpu.description,
+                device_name=dev_display_name,
                 device_instance_id=gpu.instance_id,
                 matched_hwid=gpu.hardware_ids[0] if gpu.hardware_ids else "",
                 driver_class="Display",
                 provider="NVIDIA Corporation",
-                current_version=cur_nv_ver or gpu.driver_version,
+                current_version=cur_nv_ver or ("Standardtreiber" if gpu.is_inbox else (gpu.driver_version or "Nicht installiert")),
                 current_date=gpu.driver_date,
                 new_version=new_ver,
                 new_date=rel_date,
@@ -887,14 +1023,22 @@ def search_amd_direct_updates(
     # --- 2. AMD Radeon Grafikkarte / CPU-iGPU (PCI\VEN_1002) ---
     amd_gpus = [
         d for d in inventory.connected_devices
-        if d.class_name.lower() == "display"
-        and any("VEN_1002" in h.upper() for h in (d.hardware_ids + [d.instance_id]))
+        if _is_display_or_vga_gpu(d)
+        and any("VEN_1002" in h.upper() for h in (d.hardware_ids + d.compatible_ids + [d.instance_id]))
     ]
     if amd_gpus:
         gpu = _pick_primary_amd_gpu(amd_gpus)
+        _, amd_dev_hex, resolved_amd_name = resolve_pci_gpu_name(gpu.hardware_ids, gpu.compatible_ids, gpu.instance_id)
+        if _is_generic_gpu_description(gpu.description):
+            amd_display_name = (
+                resolved_amd_name
+                or (f"AMD Radeon Grafikkarte (PCI 1002:{amd_dev_hex})" if amd_dev_hex else "AMD Radeon Graphics")
+            )
+        else:
+            amd_display_name = gpu.description
         if progress_cb:
-            progress_cb(f"Frage AMD direkt nach aktuellem Radeon Adrenalin WHQL-Treiber ({gpu.description}) ab...")
-        prof = detect_amd_adrenalin_profile(gpu.description, cpu_name=cpu_name)
+            progress_cb(f"Frage AMD direkt nach aktuellem Radeon Adrenalin WHQL-Treiber ({amd_display_name}) ab...")
+        prof = detect_amd_adrenalin_profile(amd_display_name, cpu_name=cpu_name)
         page_urls = [str(u) for u in (prof.get("page_urls") or [])]
         picked_gpu = None
         body = ""
@@ -917,14 +1061,23 @@ def search_amd_direct_updates(
         if picked_gpu:
             dl_url, new_ver = picked_gpu
             reg_ver = installed_amd.get("gpu", "")
-            cur_ver = reg_ver or gpu.driver_version
+            is_no_amd_driver = (
+                gpu.is_inbox
+                or gpu.problem_code == 28
+                or not gpu.driver_version
+                or gpu.driver_date == "2006-06-21"
+                or ("microsoft" in (gpu.driver_provider or "").lower())
+            )
             size_b, head_date = _head_metadata(dl_url, referer="https://www.amd.com/")
             rel_date = _extract_amd_release_date(body, dl_url) or head_date
-            if reg_ver and re.fullmatch(r"\d{2}\.\d{1,2}\.\d{1,2}", reg_ver):
-                is_newer = bool(new_ver) and (parse_version_tuple(new_ver) > parse_version_tuple(reg_ver))
-            elif gpu.is_inbox or gpu.driver_date == "2006-06-21" or not gpu.driver_date:
+            if is_no_amd_driver:
+                cur_ver = "Standardtreiber" if gpu.is_inbox else (gpu.driver_version or "Nicht installiert")
                 is_newer = bool(new_ver)
+            elif reg_ver and re.fullmatch(r"\d{2}\.\d{1,2}\.\d{1,2}", reg_ver):
+                cur_ver = reg_ver
+                is_newer = bool(new_ver) and (parse_version_tuple(new_ver) > parse_version_tuple(reg_ver))
             else:
+                cur_ver = reg_ver or gpu.driver_version
                 rel_ok = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", rel_date))
                 is_newer = bool(new_ver) and (not rel_ok or rel_date > gpu.driver_date)
             if is_newer:
@@ -933,7 +1086,7 @@ def search_amd_direct_updates(
                         update_id=f"amd-adrenalin-{new_ver}",
                         title=f"AMD Software: Adrenalin Edition {new_ver} (WHQL)",
                         source="AMD Direkt (WHQL)",
-                        device_name=gpu.description,
+                        device_name=amd_display_name,
                         device_instance_id=gpu.instance_id,
                         matched_hwid=gpu.hardware_ids[0] if gpu.hardware_ids else "",
                         driver_class="Display",
@@ -1014,11 +1167,23 @@ def resolve_amd_direct_package(
     key = (profile_key or "auto").strip().lower()
     amd_gpus = [
         d for d in (inventory.connected_devices if inventory else [])
-        if d.class_name.lower() == "display"
-        and any("VEN_1002" in h.upper() for h in (d.hardware_ids + [d.instance_id]))
+        if _is_display_or_vga_gpu(d)
+        and any("VEN_1002" in h.upper() for h in (d.hardware_ids + d.compatible_ids + [d.instance_id]))
     ]
     primary_gpu = _pick_primary_amd_gpu(amd_gpus) if amd_gpus else None
-    gpu_desc = primary_gpu.description if primary_gpu else ""
+    if primary_gpu:
+        _, _, resolved_amd_name = resolve_pci_gpu_name(
+            primary_gpu.hardware_ids,
+            primary_gpu.compatible_ids,
+            primary_gpu.instance_id,
+        )
+        gpu_desc = (
+            resolved_amd_name
+            if (_is_generic_gpu_description(primary_gpu.description) and resolved_amd_name)
+            else primary_gpu.description
+        )
+    else:
+        gpu_desc = ""
 
     if key == "auto":
         prof = detect_amd_adrenalin_profile(gpu_desc, cpu_name=cpu_name)
@@ -1268,7 +1433,13 @@ def search_intel_direct_updates(
                 if not matched_pat:
                     continue
 
-                is_win_inbox_dev = dev.is_inbox or (dev.driver_date == "2006-06-21")
+                is_win_inbox_dev = (
+                    dev.is_inbox
+                    or dev.problem_code == 28
+                    or not dev.driver_version
+                    or (dev.driver_date == "2006-06-21")
+                    or ("microsoft" in (dev.driver_provider or "").lower())
+                )
                 if not is_win_inbox_dev and dev.driver_version and parse_version_tuple(new_ver) <= parse_version_tuple(dev.driver_version):
                     continue
 
@@ -1281,11 +1452,15 @@ def search_intel_direct_updates(
                     continue
 
                 cls_final = dev.class_name if (cat_l == "otherdrivers" and dev.class_name) else mapped_cls
+                dev_label = dev.description
+                if _is_generic_gpu_description(dev.description) and cat_l == "graphics":
+                    _, _, res_intel_name = resolve_pci_gpu_name(dev.hardware_ids, dev.compatible_ids, dev.instance_id)
+                    dev_label = res_intel_name or f"Intel Grafik ({dev.description})"
                 cand = UpdateCandidate(
                     update_id=f"intel-dsa-{entry_id}-{dev.instance_id}",
                     title=name,
                     source="Intel Direkt (WHQL)",
-                    device_name=dev.description,
+                    device_name=dev_label,
                     device_instance_id=dev.instance_id,
                     matched_hwid=dev.hardware_ids[0] if dev.hardware_ids else matched_pat,
                     driver_class=cls_final,

@@ -215,6 +215,181 @@ PCI_KNOWN_DEVICES: dict[tuple[str, str], str] = {
     ("14C3", "0616"): "MediaTek Wi-Fi 6E Adapter",
 }
 
+NVIDIA_PCI_GPU_NAMES: dict[str, str] = {
+    # Blackwell (RTX 50)
+    "2B85": "NVIDIA GeForce RTX 5090",
+    "2B87": "NVIDIA GeForce RTX 5090 D",
+    "2C02": "NVIDIA GeForce RTX 5080",
+    "2C05": "NVIDIA GeForce RTX 5070 Ti",
+    "2F04": "NVIDIA GeForce RTX 5070",
+    "2D04": "NVIDIA GeForce RTX 5060 Ti",
+    "2D05": "NVIDIA GeForce RTX 5060",
+    "2C18": "NVIDIA GeForce RTX 5090 Laptop GPU",
+    "2C58": "NVIDIA GeForce RTX 5090 Laptop GPU",
+    "2C19": "NVIDIA GeForce RTX 5080 Laptop GPU",
+    "2C59": "NVIDIA GeForce RTX 5080 Laptop GPU",
+    "2F18": "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+    "2F58": "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+    "2D18": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "2D58": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "2D19": "NVIDIA GeForce RTX 5060 Laptop GPU",
+    "2D59": "NVIDIA GeForce RTX 5060 Laptop GPU",
+    # Ada Lovelace (RTX 40)
+    "2684": "NVIDIA GeForce RTX 4090",
+    "2685": "NVIDIA GeForce RTX 4090 D",
+    "2702": "NVIDIA GeForce RTX 4080 SUPER",
+    "2704": "NVIDIA GeForce RTX 4080",
+    "2705": "NVIDIA GeForce RTX 4070 Ti SUPER",
+    "2782": "NVIDIA GeForce RTX 4070 Ti",
+    "2783": "NVIDIA GeForce RTX 4070 SUPER",
+    "2786": "NVIDIA GeForce RTX 4070",
+    "2803": "NVIDIA GeForce RTX 4060 Ti",
+    "2805": "NVIDIA GeForce RTX 4060 Ti",
+    "2882": "NVIDIA GeForce RTX 4060",
+    "2717": "NVIDIA GeForce RTX 4090 Laptop GPU",
+    "2757": "NVIDIA GeForce RTX 4090 Laptop GPU",
+    "27A0": "NVIDIA GeForce RTX 4080 Laptop GPU",
+    "27E0": "NVIDIA GeForce RTX 4080 Laptop GPU",
+    "2820": "NVIDIA GeForce RTX 4070 Laptop GPU",
+    "2860": "NVIDIA GeForce RTX 4070 Laptop GPU",
+    "28A0": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "28E0": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "28A1": "NVIDIA GeForce RTX 4050 Laptop GPU",
+    "28E1": "NVIDIA GeForce RTX 4050 Laptop GPU",
+    # Ampere (RTX 30)
+    "2203": "NVIDIA GeForce RTX 3090 Ti",
+    "2204": "NVIDIA GeForce RTX 3090",
+    "2208": "NVIDIA GeForce RTX 3080 Ti",
+    "2206": "NVIDIA GeForce RTX 3080",
+    "2216": "NVIDIA GeForce RTX 3080",
+    "220A": "NVIDIA GeForce RTX 3080",
+    "2482": "NVIDIA GeForce RTX 3070 Ti",
+    "2484": "NVIDIA GeForce RTX 3070",
+    "2488": "NVIDIA GeForce RTX 3070",
+    "2486": "NVIDIA GeForce RTX 3060 Ti",
+    "2489": "NVIDIA GeForce RTX 3060 Ti",
+    "24C9": "NVIDIA GeForce RTX 3060 Ti",
+    "2503": "NVIDIA GeForce RTX 3060",
+    "2504": "NVIDIA GeForce RTX 3060",
+    "2544": "NVIDIA GeForce RTX 3060",
+    "2507": "NVIDIA GeForce RTX 3050",
+    "2508": "NVIDIA GeForce RTX 3050",
+    "2582": "NVIDIA GeForce RTX 3050",
+    "2584": "NVIDIA GeForce RTX 3050",
+    "2420": "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
+    "2460": "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
+    "249C": "NVIDIA GeForce RTX 3080 Laptop GPU",
+    "24DC": "NVIDIA GeForce RTX 3080 Laptop GPU",
+    "249D": "NVIDIA GeForce RTX 3070 Laptop GPU",
+    "24DD": "NVIDIA GeForce RTX 3070 Laptop GPU",
+    "2520": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "2560": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "25A0": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+    "25E0": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+    "25A2": "NVIDIA GeForce RTX 3050 Laptop GPU",
+    "25E2": "NVIDIA GeForce RTX 3050 Laptop GPU",
+    # Turing (RTX 20 / GTX 16)
+    "1E04": "NVIDIA GeForce RTX 2080 Ti",
+    "1E07": "NVIDIA GeForce RTX 2080 Ti",
+    "1E81": "NVIDIA GeForce RTX 2080 SUPER",
+    "1E82": "NVIDIA GeForce RTX 2080",
+    "1E87": "NVIDIA GeForce RTX 2080",
+    "1E84": "NVIDIA GeForce RTX 2070 SUPER",
+    "1F02": "NVIDIA GeForce RTX 2070",
+    "1F07": "NVIDIA GeForce RTX 2070",
+    "1F06": "NVIDIA GeForce RTX 2060 SUPER",
+    "1F47": "NVIDIA GeForce RTX 2060 SUPER",
+    "1F08": "NVIDIA GeForce RTX 2060",
+    "1E89": "NVIDIA GeForce RTX 2060",
+    "1F03": "NVIDIA GeForce RTX 2060",
+    "2182": "NVIDIA GeForce GTX 1660 Ti",
+    "21C4": "NVIDIA GeForce GTX 1660 SUPER",
+    "2184": "NVIDIA GeForce GTX 1660",
+    "2187": "NVIDIA GeForce GTX 1650 SUPER",
+    "1F82": "NVIDIA GeForce GTX 1650",
+    "1F0A": "NVIDIA GeForce GTX 1650",
+    "2188": "NVIDIA GeForce GTX 1650",
+    "1E90": "NVIDIA GeForce RTX 2080 Laptop GPU",
+    "1ED0": "NVIDIA GeForce RTX 2080 Laptop GPU",
+    "1F10": "NVIDIA GeForce RTX 2070 Laptop GPU",
+    "1F50": "NVIDIA GeForce RTX 2070 Laptop GPU",
+    "1F11": "NVIDIA GeForce RTX 2060 Laptop GPU",
+    "1F15": "NVIDIA GeForce RTX 2060 Laptop GPU",
+    "1F51": "NVIDIA GeForce RTX 2060 Laptop GPU",
+    "2191": "NVIDIA GeForce GTX 1660 Ti Laptop GPU",
+    "21D1": "NVIDIA GeForce GTX 1660 Ti Laptop GPU",
+    "1F91": "NVIDIA GeForce GTX 1650 Laptop GPU",
+    "1F95": "NVIDIA GeForce GTX 1650 Laptop GPU",
+    # Pascal (GTX 10)
+    "1B06": "NVIDIA GeForce GTX 1080 Ti",
+    "1B80": "NVIDIA GeForce GTX 1080",
+    "1B82": "NVIDIA GeForce GTX 1070 Ti",
+    "1B81": "NVIDIA GeForce GTX 1070",
+    "1C02": "NVIDIA GeForce GTX 1060",
+    "1C03": "NVIDIA GeForce GTX 1060",
+    "1C06": "NVIDIA GeForce GTX 1060",
+    "1C82": "NVIDIA GeForce GTX 1050 Ti",
+    "1C81": "NVIDIA GeForce GTX 1050",
+    "1D01": "NVIDIA GeForce GT 1030",
+    "1D02": "NVIDIA GeForce GT 1030",
+    "1BA0": "NVIDIA GeForce GTX 1080 (Notebooks)",
+    "1BE0": "NVIDIA GeForce GTX 1080 (Notebooks)",
+    "1BA1": "NVIDIA GeForce GTX 1070 (Notebooks)",
+    "1BE1": "NVIDIA GeForce GTX 1070 (Notebooks)",
+    "1C20": "NVIDIA GeForce GTX 1060 (Notebooks)",
+    "1C60": "NVIDIA GeForce GTX 1060 (Notebooks)",
+    "1C8C": "NVIDIA GeForce GTX 1050 Ti (Notebooks)",
+    "1C8D": "NVIDIA GeForce GTX 1050 Ti (Notebooks)",
+    # Maxwell (GTX 900 / 750)
+    "17C8": "NVIDIA GeForce GTX 980 Ti",
+    "13C0": "NVIDIA GeForce GTX 980",
+    "13C2": "NVIDIA GeForce GTX 970",
+    "1401": "NVIDIA GeForce GTX 960",
+    "1402": "NVIDIA GeForce GTX 950",
+    "1380": "NVIDIA GeForce GTX 750 Ti",
+    "1381": "NVIDIA GeForce GTX 750",
+}
+
+AMD_PCI_GPU_NAMES: dict[str, str] = {
+    # RDNA 4 (RX 9000)
+    "7550": "AMD Radeon RX 9070 XT",
+    "7590": "AMD Radeon RX 9060 XT",
+    # RDNA 3 (RX 7000 & iGPU)
+    "744C": "AMD Radeon RX 7900 XTX",
+    "747E": "AMD Radeon RX 7800 XT",
+    "7480": "AMD Radeon RX 7600",
+    "15BF": "AMD Radeon 780M",
+    "15C8": "AMD Radeon 740M",
+    "150E": "AMD Radeon 890M",
+    "1586": "AMD Radeon 8060S",
+    # RDNA 2 (RX 6000 & iGPU)
+    "73BF": "AMD Radeon RX 6800 XT",
+    "73DF": "AMD Radeon RX 6700 XT",
+    "73FF": "AMD Radeon RX 6600 XT",
+    "743F": "AMD Radeon RX 6500 XT",
+    "164E": "AMD Radeon Graphics",
+    "13C0": "AMD Radeon Graphics",
+    "1681": "AMD Radeon 680M",
+    # RDNA 1 (RX 5000)
+    "731F": "AMD Radeon RX 5700 XT",
+    "7340": "AMD Radeon RX 5500 XT",
+    # Polaris / Vega
+    "67DF": "AMD Radeon RX 580",
+    "67FF": "AMD Radeon RX 560",
+    "687F": "AMD Radeon RX Vega 64",
+    "66AF": "AMD Radeon VII",
+    "15DD": "AMD Radeon Vega Graphics",
+    "15D8": "AMD Radeon Vega Graphics",
+    "1636": "AMD Radeon Vega Graphics",
+    "1638": "AMD Radeon Vega Graphics",
+    "164C": "AMD Radeon Vega Graphics",
+}
+
+for _nv_dev, _nv_name in NVIDIA_PCI_GPU_NAMES.items():
+    PCI_KNOWN_DEVICES.setdefault(("10DE", _nv_dev), _nv_name)
+for _amd_dev, _amd_name in AMD_PCI_GPU_NAMES.items():
+    PCI_KNOWN_DEVICES.setdefault(("1002", _amd_dev), _amd_name)
+
 PCI_CLASS_CODES_DE: dict[str, str] = {
     "0101": "IDE-/Speichercontroller",
     "0104": "RAID-Speichercontroller",
@@ -285,6 +460,9 @@ _GENERIC_UNKNOWN_MARKERS = (
     "other pci bridge device",
     "serieller io-",
     "usb-controller",
+    "microsoft basic display adapter",
+    "videocontroller",
+    "video controller",
 )
 
 
@@ -411,6 +589,32 @@ def resolve_hardware_id_info(
         )
 
     return None
+
+
+def resolve_pci_gpu_name(
+    hardware_ids: Iterable[str],
+    compatible_ids: Iterable[str] = (),
+    instance_id: str = "",
+) -> tuple[str, str, str]:
+    """Löst PCI-GPU-IDs in (vendor_hex, device_hex, gpu_name) auf."""
+    all_ids = [str(x).strip() for x in hardware_ids if str(x).strip()]
+    all_ids.extend(str(x).strip() for x in compatible_ids if str(x).strip())
+    if instance_id and str(instance_id).strip():
+        all_ids.append(str(instance_id).strip())
+
+    for raw in all_ids:
+        m_pci = _PCI_VEN_DEV_RE.search(raw)
+        if not m_pci:
+            continue
+        ven = m_pci.group(1).upper()
+        dev = m_pci.group(2).upper()
+        if ven == "10DE":
+            return ven, dev, NVIDIA_PCI_GPU_NAMES.get(dev, "")
+        if ven == "1002":
+            return ven, dev, AMD_PCI_GPU_NAMES.get(dev, "")
+        if ven == "8086":
+            return ven, dev, PCI_KNOWN_DEVICES.get(("8086", dev), "")
+    return "", "", ""
 
 
 def format_device_with_hardware_hint(description: str, resolved_hint: str) -> str:

@@ -89,16 +89,7 @@ def _is_system_or_temp_dir(folder: Path) -> bool:
 
 
 def default_portable_dir(source_exe: str | Path | None = None) -> Path:
-    if source_exe is not None:
-        try:
-            src_parent = Path(source_exe).resolve().parent
-            if src_parent != src_parent.parent and not _is_system_or_temp_dir(src_parent):
-                if src_parent.name.lower() == APP_NAME.lower():
-                    return src_parent / f"{APP_NAME}-Portabel"
-                return src_parent / APP_NAME
-        except OSError:
-            pass
-    return Path.home() / APP_NAME
+    return get_user_desktop_dir() / APP_NAME
 
 
 def suggest_folder_from_browse(picked_dir: str | Path) -> Path:

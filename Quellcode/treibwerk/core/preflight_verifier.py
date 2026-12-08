@@ -87,17 +87,43 @@ def _extract_cab(cab_path: Path, target_dir: Path) -> None:
     target_res.mkdir(parents=True, exist_ok=True)
 
     # Vorab-Inspektion der CAB-Einträge (Pfad-Traversal & Dateilimit blockieren)
+    # Hinweis: expand.exe -D liefert Zeilen im Format "<cab_pfad>: <dateiname>" sowie eine Summenzeile am Ende.
     rc_d, out_d, _err_d = run_cmd(["expand.exe", "-D", str(cab_res)], timeout=60)
     if rc_d == 0 and out_d:
+        cab_prefix_low = f"{str(cab_res).lower()}:"
+        cab_name_prefix_low = f"{cab_res.name.lower()}:"
+        cab_name_low = cab_res.name.lower()
         member_count = 0
         for raw_ln in out_d.splitlines():
             ln = raw_ln.strip()
             if not ln or ln.startswith("Microsoft ") or ln.startswith("Copyright "):
                 continue
-            if ":" in ln and re.match(r"^[A-Za-z]:", ln):
-                raise ValueError(f"Unsicherer CAB-Eintrag mit Laufwerkspfad: {ln}")
-            if ln.startswith(("\\", "/")) or ".." in re.split(r"[/\\]+", ln):
-                raise ValueError(f"Unsicherer CAB-Eintrag (Pfad-Traversal): {ln}")
+            ln_low = ln.lower()
+            if ln_low.startswith(cab_prefix_low):
+                entry = ln[len(cab_prefix_low):].strip()
+            elif ln_low.startswith(cab_name_prefix_low):
+                entry = ln[len(cab_name_prefix_low):].strip()
+            else:
+                m_cab = re.match(r'^([A-Za-z]:\\[^*?"<>|]+?\.cab):\s*(.+)$', ln, re.IGNORECASE)
+                if m_cab and Path(m_cab.group(1)).name.lower() == cab_name_low:
+                    entry = m_cab.group(2).strip()
+                elif (
+                    re.match(r"^\d+\s+\S+", ln)
+                    and ":" not in ln
+                    and "\\" not in ln
+                    and "/" not in ln
+                    and ".." not in ln
+                ):
+                    continue
+                else:
+                    entry = ln
+
+            if not entry:
+                continue
+            if re.match(r"^[A-Za-z]:", entry):
+                raise ValueError(f"Unsicherer CAB-Eintrag mit Laufwerkspfad: {entry}")
+            if entry.startswith(("\\", "/")) or ".." in re.split(r"[/\\]+", entry):
+                raise ValueError(f"Unsicherer CAB-Eintrag (Pfad-Traversal): {entry}")
             member_count += 1
             if member_count > _MAX_ZIP_FILES:
                 raise ValueError("CAB-Dateilimit überschritten.")
