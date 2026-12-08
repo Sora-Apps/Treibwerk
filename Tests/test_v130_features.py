@@ -254,19 +254,6 @@ class TestV130Features(unittest.TestCase):
             self.assertFalse(dlg.btn_backup_selected.isEnabled())
             dlg.close()
 
-            # UpdatesView forwards request_backup_device from popout
-            uv = UpdatesView()
-            uv.set_uptodate_devices([dev_oem])
-            forwarded: list[DeviceInfo] = []
-            uv.request_backup_device.connect(forwarded.append)
-            pop = uv.open_uptodate_popout()
-            pop.tbl_devices.selectRow(0)
-            pop.btn_backup_selected.click()
-            self.assertEqual(len(forwarded), 1)
-            self.assertEqual(forwarded[0].driver_name, "oem2.inf")
-            pop.close()
-            uv.close()
-
     def test_7_driver_snapshot_history_diff_and_backup_view_tab(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db = AuditDatabase(Path(td) / "audit.db")
@@ -338,7 +325,7 @@ class TestV130Features(unittest.TestCase):
             bv = BackupView()
             bv.resize(980, 620)
             bv.show()
-            self.assertEqual(bv.tabs.count(), 3)
+            self.assertEqual(bv.tabs.count(), 4)
             self.assertEqual(bv.tabs.tabText(2), "Treiber-Verlauf")
             bv.set_snapshot_diff(d2, snapshot_count=2, can_save_snapshot=True)
             self.assertEqual(bv.tbl_history.rowCount(), 2)

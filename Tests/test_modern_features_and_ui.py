@@ -198,7 +198,7 @@ class TestModernFeaturesAndUi(unittest.TestCase):
             self.assertIn("2", uv.lbl_hero_title.text())
             self.assertIn("veraltet", uv.lbl_hero_title.text())
             self.assertEqual(uv.visible_card_count(), 2)
-            self.assertIn("Aktuell (1", uv.btn_toggle_uptodate.text())
+            self.assertFalse(hasattr(uv, "btn_toggle_uptodate"))
 
             self.assertFalse(hasattr(uv, "inp_search"))
             self.assertFalse(hasattr(uv, "btn_search_toggle"))
@@ -267,12 +267,6 @@ class TestModernFeaturesAndUi(unittest.TestCase):
             )
             self.app.processEvents()
             self.assertFalse(uv.lbl_tf_speed.isVisible())
-
-            self.assertTrue(uv.btn_toggle_uptodate.isEnabled())
-            pop = uv.open_uptodate_popout()
-            self.assertTrue(pop.isVisible())
-            self.assertEqual(pop.tbl_devices.rowCount(), 1)
-            pop.close()
 
             card = uv._cards[0]
             self.assertLessEqual(card.width(), uv.scroll_cards.viewport().width() + 2)
@@ -403,12 +397,12 @@ class TestModernFeaturesAndUi(unittest.TestCase):
             card_labels = [lbl.text() for lbl in uv.cards_container.findChildren(QLabel)]
             self.assertFalse(any("Treiber nicht angeschlossener Geräte" in t for t in card_labels))
 
-            # ToolsView 9-Kachel-Raster (symmetrisch 3x3) & 5 funktionale Unterseiten
+            # ToolsView 9-Kachel-Raster (symmetrisch 3x3) & 6 funktionale Unterseiten
             tv = win.tools_view
             self.assertEqual(len(tv._tiles), 9)
             self.assertFalse(hasattr(tv, "tile_amd_adrenalin"))
-            self.assertEqual(tv.tools_stack.count(), 6)
-            for sub_idx in range(6):
+            self.assertEqual(tv.tools_stack.count(), 7)
+            for sub_idx in range(7):
                 tv.open_subpage(sub_idx)
                 self.assertEqual(tv.tools_stack.currentIndex(), sub_idx)
             tv.open_subpage(0)
@@ -863,14 +857,13 @@ class TestModernFeaturesAndUi(unittest.TestCase):
             uv.set_candidates([c1], "1 Update")
             uv.set_uptodate_devices(devs)
             self.app.processEvents()
-            self.assertIn("Aktuell (50", uv.btn_toggle_uptodate.text())
-            self.assertTrue(uv.btn_toggle_uptodate.isEnabled())
+            self.assertFalse(hasattr(uv, "btn_toggle_uptodate"))
 
-            uv.btn_toggle_uptodate.click()
+            from treibwerk.ui.dialogs import UpToDateDevicesDialog
+
+            pop = UpToDateDevicesDialog(devs, parent=win)
+            pop.show()
             self.app.processEvents()
-            pop = uv._uptodate_dialog
-            self.assertIsNotNone(pop)
-            assert pop is not None
             self.assertTrue(pop.isVisible())
             self.assertGreaterEqual(pop.height(), 500)
             self.assertEqual(pop.tbl_devices.rowCount(), 50)
@@ -882,7 +875,7 @@ class TestModernFeaturesAndUi(unittest.TestCase):
             self.app.processEvents()
             self.assertEqual(pop.tbl_devices.rowCount(), 50)
 
-            uv.set_uptodate_devices(devs[:12])
+            pop.set_devices(devs[:12])
             self.app.processEvents()
             self.assertEqual(pop.tbl_devices.rowCount(), 12)
             self.assertGreaterEqual(pop.tbl_devices.columnWidth(1), 240)

@@ -115,15 +115,18 @@ def inspect_nvidia_archive_components(exe_path: str | Path) -> set[str]:
     if not p.is_file():
         return set()
     rc, stdout, _ = run_cmd(["tar.exe", "-tf", str(p)], timeout=45)
-    if not stdout:
+    if rc != 0 or not stdout:
         return set()
     top: set[str] = set()
     for line in stdout.splitlines():
-        clean = line.strip().strip("/")
+        clean = line.strip()
+        while clean.startswith("./") or clean.startswith(".\\"):
+            clean = clean[2:]
+        clean = clean.strip("/\\")
         if not clean:
             continue
         head = clean.split("/", 1)[0].split("\\", 1)[0].strip()
-        if head:
+        if head and head not in (".", ".."):
             top.add(head)
     return top
 
@@ -210,6 +213,10 @@ def prepare_clean_nvidia_package(
         progress_cb("Analysiere NVIDIA-Paketkomponenten...")
     available = inspect_nvidia_archive_components(src)
     selected = select_archive_entries_for_options(options, available or None)
+    if not selected or not any(s.lower() == "display.driver" for s in selected):
+        raise RuntimeError(
+            "Selektives Entpacken abgebrochen: Keine gültigen NVIDIA-Kernkomponenten (Display.Driver) ausgewählt."
+        )
 
     if progress_cb:
         progress_cb(f"Entpacke {len(selected)} ausgewählte NVIDIA-Komponente(n)...")

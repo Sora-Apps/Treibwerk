@@ -306,6 +306,7 @@ class AuditDatabase:
         if not k_norm:
             return
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT value FROM settings WHERE key = ?", ("ignored_updates",)).fetchone()
             items: list[dict[str, str]] = []
             if row:
@@ -334,6 +335,7 @@ class AuditDatabase:
     def unignore_update(self, key: str) -> None:
         k_norm = (key or "").strip().lower()
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT value FROM settings WHERE key = ?", ("ignored_updates",)).fetchone()
             items: list[dict[str, str]] = []
             if row:

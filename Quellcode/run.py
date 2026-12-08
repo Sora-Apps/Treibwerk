@@ -71,7 +71,7 @@ def main() -> int:
     app.setWindowIcon(create_app_icon(128))
 
     # Deinstallations-Modus (über Windows "Installierte Apps" -> UninstallString)
-    if is_uninstall_invocation(sys.argv):
+    if is_uninstall_invocation(sys.argv[1:]):
         args_low = [a.strip().lower() for a in sys.argv[1:]]
         exe_target = _resolve_uninstall_target(sys.argv[1:])
         install_dir = exe_target.parent

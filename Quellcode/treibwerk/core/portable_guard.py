@@ -87,7 +87,22 @@ def assess_portable_folder(exe_path: str | Path) -> PortableFolderStatus:
     """Prüft, ob die ausführbare Datei in einem eigenen Treibwerk-Ordner liegt."""
     exe = Path(exe_path).resolve()
     cur = exe.parent
-    suggested = cur / "Treibwerk"
+    unsafe_roots = [
+        os.environ.get("SystemRoot", ""),
+        os.environ.get("ProgramFiles", ""),
+        os.environ.get("ProgramFiles(x86)", ""),
+    ]
+    cur_norm_str = _norm_path(cur)
+    temp_root = tempfile.gettempdir()
+    in_unsafe_root = (
+        (bool(temp_root) and cur_norm_str == _norm_path(Path(temp_root)))
+        or any(
+            r and (cur_norm_str == _norm_path(Path(r)) or cur.is_relative_to(Path(r).resolve()))
+            for r in unsafe_roots
+            if Path(r).exists()
+        )
+    )
+    suggested = (Path.home() / "Treibwerk") if in_unsafe_root else (cur / "Treibwerk")
 
     # Regel 1: Laufwerks-Stammverzeichnis (z. B. C:\ oder D:\)
     if cur == cur.parent:
@@ -258,11 +273,15 @@ def prepare_relocated_portable_folder(
     if dst_dir == src.parent:
         raise ValueError("Zielordner darf nicht dem aktuellen losen Ordner entsprechen.")
 
-    dst_dir.mkdir(parents=True, exist_ok=True)
     old_internal = src.parent / "_internal"
+    if old_internal.is_dir() and dst_dir.is_relative_to(old_internal.resolve()):
+        raise ValueError("Zielordner darf nicht innerhalb von _internal liegen.")
+    old_data = src.parent / "Daten"
+    if old_data.exists() and dst_dir.is_relative_to(old_data.resolve()):
+        raise ValueError("Zielordner darf nicht innerhalb des bestehenden Daten-Ordners liegen.")
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
     if old_internal.is_dir():
-        if dst_dir.is_relative_to(old_internal.resolve()):
-            raise ValueError("Zielordner darf nicht innerhalb von _internal liegen.")
         shutil.copytree(old_internal, dst_dir / "_internal", dirs_exist_ok=True)
 
     target_exe = dst_dir / src.name
@@ -270,10 +289,7 @@ def prepare_relocated_portable_folder(
     if not target_exe.is_file() or target_exe.stat().st_size != src.stat().st_size:
         raise RuntimeError(f"Kopieren nach '{target_exe}' unvollständig.")
 
-    old_data = src.parent / "Daten"
     new_data = dst_dir / "Daten"
-    if old_data.exists() and dst_dir.is_relative_to(old_data.resolve()):
-        raise ValueError("Zielordner darf nicht innerhalb des bestehenden Daten-Ordners liegen.")
     if old_data.is_dir() and not new_data.exists():
         shutil.move(str(old_data), str(new_data))
 
@@ -318,7 +334,10 @@ def spawn_cleanup_and_relaunch(
     remove_old_internal = old_internal.is_dir() and new_internal.is_dir() and old_internal != new_internal
     internal_del_block = (
         f"$oldInt = {_ps_quote(str(old_internal))}; "
-        "if (Test-Path -LiteralPath $oldInt) { Remove-Item -LiteralPath $oldInt -Recurse -Force -ErrorAction SilentlyContinue }; "
+        "for ($j = 0; $j -lt 30; $j++) { "
+        "  if (-not (Test-Path -LiteralPath $oldInt)) { break }; "
+        "  try { Remove-Item -LiteralPath $oldInt -Recurse -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 250 } "
+        "}; "
         if remove_old_internal
         else ""
     )
@@ -337,9 +356,11 @@ def spawn_cleanup_and_relaunch(
     )
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    ps_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    ps_bin = str(ps_exe) if ps_exe.is_file() else "powershell.exe"
     subprocess.Popen(
         [
-            "powershell.exe",
+            ps_bin,
             "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",

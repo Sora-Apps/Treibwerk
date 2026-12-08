@@ -23,6 +23,7 @@ from treibwerk.config import (
     GITHUB_REPO,
     SETUP_ASSET_NAME,
     SETUP_SHA256_ASSET_NAME,
+    get_staging_dir,
 )
 from treibwerk.core.installer import (
     CREATE_NEW_PROCESS_GROUP,
@@ -105,8 +106,15 @@ def _open_safe_https(
     opener = urllib.request.build_opener(_SafeGitHubRedirectHandler(allowed_hosts))
     req = urllib.request.Request(validated, headers=headers)
     resp = opener.open(req, timeout=timeout)
-    final_url = getattr(resp, "geturl", lambda: validated)()
-    validate_https_url(final_url, allowed_hosts)
+    try:
+        final_url = getattr(resp, "geturl", lambda: validated)()
+        validate_https_url(final_url, allowed_hosts)
+    except Exception:
+        try:
+            resp.close()
+        except Exception:
+            pass
+        raise
     return resp
 
 
@@ -448,16 +456,17 @@ def download_and_verify_app_update(
     validate_https_url(release.setup_url, ALLOWED_GITHUB_DOWNLOAD_HOSTS)
     validate_https_url(release.sha256_url, ALLOWED_GITHUB_DOWNLOAD_HOSTS)
 
-    dst_dir = (
-        Path(staging_dir).resolve()
-        if staging_dir is not None
-        else (Path(tempfile.gettempdir()) / "Treibwerk-Update").resolve()
-    )
+    raw_dst = Path(staging_dir) if staging_dir is not None else (get_staging_dir() / "app_update")
+    if raw_dst.is_symlink():
+        raise ValueError(f"Sicherheitsblock: Zielordner ist ein Symlink: {raw_dst}")
+    dst_dir = raw_dst.resolve()
     dst_dir.mkdir(parents=True, exist_ok=True)
 
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", release.version or "latest")
     part_path = dst_dir / f"Treibwerk-Setup-{safe_ver}.exe.part"
     final_path = dst_dir / f"Treibwerk-Setup-{safe_ver}.exe"
+    if part_path.is_symlink() or final_path.is_symlink():
+        raise ValueError("Sicherheitsblock: Symlink im Update-Staging-Ordner erkannt.")
 
     # Veraltete Setup-Artefakte im Update-Staging aufräumen
     for old_file in dst_dir.glob("Treibwerk-Setup-*.exe*"):
@@ -614,14 +623,25 @@ def launch_in_place_update(
     *,
     pid_to_wait: Optional[int] = None,
     relaunch: bool = True,
+    expected_sha256: str = "",
 ) -> subprocess.Popen:
     """Startet das verifizierte Setup im automatischen In-Place-Update-Modus."""
-    resolved_setup = Path(setup_exe).resolve()
+    setup_raw = Path(setup_exe)
+    if setup_raw.is_symlink():
+        raise ValueError(f"Sicherheitsblock: Setup-Datei ist ein Symlink: {setup_raw}")
+    resolved_setup = setup_raw.resolve()
     resolved_target = Path(target_dir).resolve()
     if not resolved_setup.is_file():
         raise FileNotFoundError(f"Setup-Datei nicht gefunden: {resolved_setup}")
     if not resolved_target.is_dir():
         raise FileNotFoundError(f"Zielordner nicht gefunden: {resolved_target}")
+    if expected_sha256:
+        ok_sha, actual_sha = verify_sha256(resolved_setup, expected_sha256)
+        if not ok_sha:
+            raise ValueError(
+                "Sicherheitsabbruch vor Update-Start: SHA-256 stimmt nicht mehr überein "
+                f"(erwartet {expected_sha256[:16]}…, erhalten {actual_sha[:16]}…)."
+            )
 
     update_mode = "install" if str(mode).strip().lower() in ("installed", "install") else "portable"
     wait_pid = int(pid_to_wait if pid_to_wait is not None else os.getpid())

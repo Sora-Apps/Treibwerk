@@ -265,6 +265,7 @@ ACPI_PREFIXES_DE: dict[str, str] = {
 _PCI_VEN_DEV_RE = re.compile(r"PCI\\VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", re.IGNORECASE)
 _PCI_CC_RE = re.compile(r"PCI\\CC_([0-9A-F]{4})", re.IGNORECASE)
 _USB_VID_PID_RE = re.compile(r"USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", re.IGNORECASE)
+_ACPI_VEN_DEV_RE = re.compile(r"(?:ACPI|PNP)\\VEN_([A-Z0-9]{3,4})&DEV_([0-9A-F]{4})", re.IGNORECASE)
 _ACPI_ID_RE = re.compile(r"(?:ACPI|PNP)\\([A-Z0-9_]+)", re.IGNORECASE)
 
 _GENERIC_UNKNOWN_MARKERS = (
@@ -376,25 +377,37 @@ def resolve_hardware_id_info(
         )
 
     # 4. ACPI\... / PNP\...
+    acpi_candidates: list[tuple[str, str]] = []
     for raw in all_ids:
-        m_acpi = _ACPI_ID_RE.search(raw)
-        if not m_acpi:
-            continue
-        acpi_code = m_acpi.group(1).upper()
+        m_ven_dev = _ACPI_VEN_DEV_RE.search(raw)
+        if m_ven_dev:
+            acpi_code = (m_ven_dev.group(1) + m_ven_dev.group(2)).upper()
+        else:
+            m_acpi = _ACPI_ID_RE.search(raw)
+            if not m_acpi:
+                continue
+            acpi_code = m_acpi.group(1).upper()
         matched_label = ""
         for prefix, label in ACPI_PREFIXES_DE.items():
             if acpi_code.startswith(prefix):
                 matched_label = label
                 break
-        if not matched_label:
-            matched_label = f"ACPI-/Systemkomponente ({acpi_code})"
+        acpi_candidates.append((acpi_code, matched_label))
+
+    if acpi_candidates:
+        best_code, best_label = next(
+            ((c, lbl) for c, lbl in acpi_candidates if lbl),
+            acpi_candidates[0],
+        )
+        if not best_label:
+            best_label = f"ACPI-/Systemkomponente ({best_code})"
         return ResolvedHardwareInfo(
             bus_type="ACPI",
-            vendor_id=acpi_code[:4],
-            device_id=acpi_code,
-            vendor_name=matched_label.split()[0],
-            device_type_de=matched_label,
-            summary_de=f"{matched_label} [{acpi_code}]",
+            vendor_id=best_code[:4],
+            device_id=best_code,
+            vendor_name=best_label.split()[0],
+            device_type_de=best_label,
+            summary_de=f"{best_label} [{best_code}]",
         )
 
     return None

@@ -549,6 +549,16 @@ QLabel[badge="muted"] {{
     font-weight: 700;
 }}
 
+QLabel[badge="accent"] {{
+    background-color: {c['accent_soft']};
+    color: {c['cyan']};
+    border: 1px solid {c['accent']};
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 700;
+}}
+
 QGroupBox {{
     background-color: {c['card']};
     border: 1px solid {c['border']};
@@ -632,6 +642,12 @@ QPushButton[variant="warning"] {{
 
 QPushButton[variant="warning"]:hover {{
     background-color: {c['control_hover']};
+}}
+
+QPushButton[variant="warning"]:disabled {{
+    background-color: {c['card_alt']};
+    color: {c['text_muted']};
+    border-color: {c['border']};
 }}
 
 QPushButton[variant="danger"] {{
@@ -763,6 +779,12 @@ QPushButton[variant="split_arrow"]:hover {{
     background-color: {c['cta_hover']};
 }}
 
+QPushButton[variant="split_arrow"]:disabled {{
+    background-color: {c['control']};
+    color: {c['text_muted']};
+    border-left: 1px solid {c['border']};
+}}
+
 QPushButton[variant="driver_upd"] {{
     background-color: {c['control']};
     color: {c['text']};
@@ -776,6 +798,12 @@ QPushButton[variant="driver_upd"]:hover {{
     background-color: {c['accent']};
     color: #FFFFFF;
     border-color: {c['accent']};
+}}
+
+QPushButton[variant="driver_upd"]:disabled {{
+    background-color: {c['card_alt']};
+    color: {c['text_muted']};
+    border-color: {c['border']};
 }}
 
 QPushButton[variant="dots"] {{
@@ -798,6 +826,12 @@ QPushButton[variant="dots"]:pressed {{
     background-color: {c['control_pressed']};
 }}
 
+QPushButton[variant="dots"]:disabled {{
+    background-color: {c['card_alt']};
+    color: {c['text_muted']};
+    border-color: {c['border']};
+}}
+
 QPushButton[variant="ghost"] {{
     background-color: transparent;
     border: none;
@@ -809,6 +843,11 @@ QPushButton[variant="ghost"]:hover {{
     background-color: {c['card_hover']};
     color: {c['text']};
     border-radius: 6px;
+}}
+
+QPushButton[variant="ghost"]:disabled {{
+    background-color: transparent;
+    color: {c['text_muted']};
 }}
 
 QPushButton[variant="sidebar_util"] {{

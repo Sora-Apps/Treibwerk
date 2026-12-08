@@ -32,10 +32,11 @@ from PyQt6.QtWidgets import (
 
 from treibwerk.config import CLEANUP_CONFIRMATION_WORD, get_class_display_name_de
 from treibwerk.core.amd_adrenalin import AmdAdrenalinOptions
+from treibwerk.core.backup_vault import ExportedDriverCandidate
 from treibwerk.core.nvidia_cleanstall import NvidiaCleanstallOptions
 from treibwerk.core.portable_guard import PortableFolderStatus, assess_portable_folder
 from treibwerk.core.scanner import get_driverstore_inf_location
-from treibwerk.models import BackupEntry, CleanupAssessment, DeviceInfo, UpdateCandidate, format_bytes_de, format_date_de
+from treibwerk.models import BackupEntry, CleanupAssessment, DeviceInfo, DriverPackage, UpdateCandidate, format_bytes_de, format_date_de
 from treibwerk.ui.theme import (
     ElidedLabel,
     apply_windows_titlebar_theme,
@@ -2066,4 +2067,457 @@ class ManualDriverBackupDialog(QDialog):
         row = self.tbl_devices.currentRow()
         if 0 <= row < len(self._visible_devices):
             self.selected_device = self._visible_devices[row]
+            self.accept()
+
+
+class ExportDriversDialog(QDialog):
+    """Dialog zur gezielten Mehrfachauswahl von OEM-Treibern für den Export."""
+
+    def __init__(
+        self,
+        packages: list[DriverPackage],
+        devices: Optional[list[DeviceInfo]] = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Treiber gezielt exportieren")
+        self.setWindowIcon(create_app_icon(64))
+        self.resize(860, 560)
+        self.setMinimumSize(720, 460)
+        _apply_dialog_titlebar(self, parent)
+
+        self._dev_names_by_inf: dict[str, str] = {}
+        for dev in (devices or []):
+            dn = (dev.driver_name or "").strip().lower()
+            if dn.startswith("oem") and dev.description and dn not in self._dev_names_by_inf:
+                self._dev_names_by_inf[dn] = dev.description
+
+        self._all_packages: list[DriverPackage] = sorted(
+            [p for p in packages if (p.published_name or "").lower().startswith("oem")],
+            key=lambda p: (
+                get_class_display_name_de(p.class_name).lower(),
+                (self._dev_names_by_inf.get(p.published_name.lower()) or p.original_name).lower(),
+            ),
+        )
+        self._checked_infs: set[str] = set()
+        self._visible_packages: list[DriverPackage] = []
+        self._syncing_checks = False
+        self.selected_packages: list[DriverPackage] = []
+        self.selected_target_dir: Optional[Path] = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        lbl_intro = QLabel(
+            "Wählen Sie die OEM-Treiberpakete aus, die inklusive SHA-256-Manifest und "
+            "Installationsskript in einen Zielordner exportiert werden sollen."
+        )
+        lbl_intro.setProperty("role", "muted")
+        lbl_intro.setWordWrap(True)
+        root.addWidget(lbl_intro)
+
+        flt = QHBoxLayout()
+        flt.setSpacing(8)
+        self.inp_search = QLineEdit()
+        self.inp_search.setPlaceholderText("Gerät, INF, Kategorie, Anbieter oder Version suchen...")
+        self.inp_search.setClearButtonEnabled(True)
+        self.inp_search.textChanged.connect(self._render_table)
+        flt.addWidget(self.inp_search, 1)
+
+        self.cmb_category = QComboBox()
+        self.cmb_category.addItem("Alle Kategorien", "")
+        cats = sorted({get_class_display_name_de(p.class_name) for p in self._all_packages if p.class_name})
+        for c in cats:
+            self.cmb_category.addItem(c, c)
+        self.cmb_category.currentIndexChanged.connect(self._render_table)
+        flt.addWidget(self.cmb_category)
+
+        btn_all = QPushButton("Alle sichtbaren")
+        btn_all.clicked.connect(lambda: self._set_visible_checked(True))
+        flt.addWidget(btn_all)
+
+        btn_none = QPushButton("Keine")
+        btn_none.clicked.connect(lambda: self._set_visible_checked(False))
+        flt.addWidget(btn_none)
+        root.addLayout(flt)
+
+        self.tbl_packages = QTableWidget(0, 6)
+        self.tbl_packages.setHorizontalHeaderLabels(
+            ["", "Gerät / Treiber", "Kategorie", "OEM-Paket", "Version", "Anbieter"]
+        )
+        self.tbl_packages.verticalHeader().setVisible(False)
+        self.tbl_packages.setAlternatingRowColors(True)
+        self.tbl_packages.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_packages.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_packages.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_packages.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tbl_packages.setWordWrap(False)
+
+        hdr = self.tbl_packages.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_packages.setColumnWidth(0, 34)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.tbl_packages.setColumnWidth(2, 130)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.tbl_packages.setColumnWidth(3, 92)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_packages.setColumnWidth(4, 118)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_packages.setColumnWidth(5, 145)
+
+        self.tbl_packages.itemChanged.connect(self._on_item_changed)
+        root.addWidget(self.tbl_packages, 1)
+
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(8)
+        dir_row.addWidget(QLabel("Zielordner:"))
+        self.inp_target_dir = QLineEdit(str(Path.home() / "Documents" / "Treibwerk-Export"))
+        dir_row.addWidget(self.inp_target_dir, 1)
+        self.btn_browse = QPushButton("Ordner wählen…")
+        self.btn_browse.clicked.connect(self._browse_dir)
+        dir_row.addWidget(self.btn_browse)
+        root.addLayout(dir_row)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        self.btn_cancel = QPushButton("Abbrechen")
+        self.btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(self.btn_cancel)
+
+        self.btn_export = QPushButton("Ausgewählte exportieren (0)")
+        self.btn_export.setProperty("variant", "primary")
+        self.btn_export.setEnabled(False)
+        self.btn_export.clicked.connect(self._accept_export)
+        btns.addWidget(self.btn_export)
+        root.addLayout(btns)
+
+        self._render_table()
+
+    def _render_table(self) -> None:
+        q = self.inp_search.text().strip().lower()
+        cat_filter = str(self.cmb_category.currentData() or "")
+        vis: list[DriverPackage] = []
+        for p in self._all_packages:
+            cat_de = get_class_display_name_de(p.class_name)
+            if cat_filter and cat_de != cat_filter:
+                continue
+            dev_name = self._dev_names_by_inf.get(p.published_name.lower(), "")
+            disp = f"{dev_name} ({p.original_name})" if dev_name else p.original_name
+            if q:
+                blob = f"{disp} {cat_de} {p.published_name} {p.driver_version} {p.provider_name}".lower()
+                if q not in blob:
+                    continue
+            vis.append(p)
+
+        self._visible_packages = vis
+        self._syncing_checks = True
+        try:
+            self.tbl_packages.setRowCount(len(vis))
+            for r, p in enumerate(vis):
+                dev_name = self._dev_names_by_inf.get(p.published_name.lower(), "")
+                disp = f"{dev_name} ({p.original_name})" if dev_name else (p.original_name or p.published_name)
+                cat_de = get_class_display_name_de(p.class_name)
+
+                it_chk = QTableWidgetItem("")
+                it_chk.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+                it_chk.setCheckState(
+                    Qt.CheckState.Checked if p.published_name.lower() in self._checked_infs else Qt.CheckState.Unchecked
+                )
+                tip_exp = format_tooltip([
+                    disp,
+                    f"Kategorie: {cat_de}",
+                    f"OEM-Paket: {p.published_name}",
+                    f"Version: {p.driver_version or '-'}",
+                    f"Anbieter: {p.provider_name or '-'}",
+                ])
+                self.tbl_packages.setItem(r, 0, it_chk)
+                for col_idx, col_val in (
+                    (1, disp),
+                    (2, cat_de),
+                    (3, p.published_name),
+                    (4, p.driver_version or "-"),
+                    (5, p.provider_name or "-"),
+                ):
+                    it_col = QTableWidgetItem(col_val)
+                    it_col.setToolTip(tip_exp)
+                    self.tbl_packages.setItem(r, col_idx, it_col)
+        finally:
+            self._syncing_checks = False
+        self._update_export_btn()
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._syncing_checks or item.column() != 0:
+            return
+        row = item.row()
+        if 0 <= row < len(self._visible_packages):
+            key = self._visible_packages[row].published_name.lower()
+            if item.checkState() == Qt.CheckState.Checked:
+                self._checked_infs.add(key)
+            else:
+                self._checked_infs.discard(key)
+            self._update_export_btn()
+
+    def _set_visible_checked(self, checked: bool) -> None:
+        self._syncing_checks = True
+        try:
+            for r, p in enumerate(self._visible_packages):
+                key = p.published_name.lower()
+                if checked:
+                    self._checked_infs.add(key)
+                else:
+                    self._checked_infs.discard(key)
+                it = self.tbl_packages.item(r, 0)
+                if it is not None:
+                    it.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        finally:
+            self._syncing_checks = False
+        self._update_export_btn()
+
+    def _update_export_btn(self) -> None:
+        cnt = len(self._checked_infs)
+        self.btn_export.setText(f"Ausgewählte exportieren ({cnt})")
+        self.btn_export.setEnabled(cnt > 0)
+
+    def _browse_dir(self) -> None:
+        picked = QFileDialog.getExistingDirectory(
+            self,
+            "Zielordner für Treiber-Export wählen",
+            self.inp_target_dir.text().strip() or str(Path.home()),
+        )
+        if picked:
+            self.inp_target_dir.setText(picked)
+
+    def _accept_export(self) -> None:
+        raw_dir = self.inp_target_dir.text().strip()
+        if not raw_dir:
+            QMessageBox.warning(self, "Zielordner fehlt", "Bitte geben Sie einen gültigen Zielordner an.")
+            return
+        target_p = Path(raw_dir)
+        if target_p.exists() and not target_p.is_dir():
+            QMessageBox.warning(self, "Ungültiger Zielpfad", f"Der angegebene Pfad ist eine Datei und kein Ordner:\n{target_p}")
+            return
+        try:
+            target_p.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Ungültiger Zielpfad", f"Der Zielordner konnte nicht erstellt werden:\n{target_p}\n\n{exc}")
+            return
+        self.selected_target_dir = target_p
+        self.selected_packages = [
+            p for p in self._all_packages if p.published_name.lower() in self._checked_infs
+        ]
+        if self.selected_packages:
+            self.accept()
+
+
+class ImportDriversDialog(QDialog):
+    """Dialog zur gezielten Auswahl & WHQL-geprüften Installation importierter Treiberpakete."""
+
+    def __init__(
+        self,
+        source_dir: Path,
+        candidates: list[ExportedDriverCandidate],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Treiber aus Ordner importieren")
+        self.setWindowIcon(create_app_icon(64))
+        self.resize(880, 560)
+        self.setMinimumSize(740, 460)
+        _apply_dialog_titlebar(self, parent)
+
+        self._all_candidates = list(candidates)
+        self._checked_paths: set[str] = {
+            c.inf_path for c in self._all_candidates if c.sha256_ok is not False
+        }
+        self._visible_candidates: list[ExportedDriverCandidate] = []
+        self._syncing_checks = False
+        self.selected_candidates: list[ExportedDriverCandidate] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        lbl_src = ElidedLabel(f"Quellordner: {source_dir}")
+        lbl_src.setProperty("role", "muted")
+        lbl_src.setToolTip(str(source_dir))
+        root.addWidget(lbl_src)
+
+        lbl_info = QLabel(
+            "Jedes ausgewählte Paket durchläuft vor der Installation zwingend den 10-Punkte-WHQL-Treiberprüfer."
+        )
+        lbl_info.setProperty("role", "muted")
+        lbl_info.setWordWrap(True)
+        root.addWidget(lbl_info)
+
+        flt = QHBoxLayout()
+        flt.setSpacing(8)
+        self.inp_search = QLineEdit()
+        self.inp_search.setPlaceholderText("Treiber, INF, Kategorie, Anbieter oder Version suchen...")
+        self.inp_search.setClearButtonEnabled(True)
+        self.inp_search.textChanged.connect(self._render_table)
+        flt.addWidget(self.inp_search, 1)
+
+        btn_all = QPushButton("Alle")
+        btn_all.clicked.connect(lambda: self._set_visible_checked(True))
+        flt.addWidget(btn_all)
+
+        btn_none = QPushButton("Keine")
+        btn_none.clicked.connect(lambda: self._set_visible_checked(False))
+        flt.addWidget(btn_none)
+        root.addLayout(flt)
+
+        self.tbl_candidates = QTableWidget(0, 6)
+        self.tbl_candidates.setHorizontalHeaderLabels(
+            ["", "Treiber / Paket", "Kategorie", "Version", "Anbieter", "Integrität"]
+        )
+        self.tbl_candidates.verticalHeader().setVisible(False)
+        self.tbl_candidates.setAlternatingRowColors(True)
+        self.tbl_candidates.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_candidates.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_candidates.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_candidates.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tbl_candidates.setWordWrap(False)
+
+        hdr = self.tbl_candidates.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_candidates.setColumnWidth(0, 34)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.tbl_candidates.setColumnWidth(2, 130)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.tbl_candidates.setColumnWidth(3, 118)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_candidates.setColumnWidth(4, 150)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_candidates.setColumnWidth(5, 118)
+
+        self.tbl_candidates.itemChanged.connect(self._on_item_changed)
+        root.addWidget(self.tbl_candidates, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        self.btn_cancel = QPushButton("Abbrechen")
+        self.btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(self.btn_cancel)
+
+        self.btn_import = QPushButton("Ausgewählte importieren (0)")
+        self.btn_import.setProperty("variant", "primary")
+        self.btn_import.setEnabled(False)
+        self.btn_import.clicked.connect(self._accept_import)
+        btns.addWidget(self.btn_import)
+        root.addLayout(btns)
+
+        self._render_table()
+
+    def _render_table(self) -> None:
+        q = self.inp_search.text().strip().lower()
+        vis: list[ExportedDriverCandidate] = []
+        for c in self._all_candidates:
+            cat_de = get_class_display_name_de(c.class_name) if c.class_name else "Gerätetreiber"
+            disp = f"{c.display_name} ({c.original_inf})" if c.display_name != c.original_inf else c.original_inf
+            if q:
+                blob = f"{disp} {cat_de} {c.version} {c.provider}".lower()
+                if q not in blob:
+                    continue
+            vis.append(c)
+
+        mode = getattr(self.parent(), "theme_mode", "dark") if self.parent() is not None else "dark"
+        pal = get_palette(mode)
+        self._visible_candidates = vis
+        self._syncing_checks = True
+        try:
+            self.tbl_candidates.setRowCount(len(vis))
+            for r, c in enumerate(vis):
+                cat_de = get_class_display_name_de(c.class_name) if c.class_name else "Gerätetreiber"
+                disp = f"{c.display_name} ({c.original_inf})" if c.display_name != c.original_inf else c.original_inf
+
+                it_chk = QTableWidgetItem("")
+                if c.sha256_ok is False:
+                    it_chk.setFlags(Qt.ItemFlag.ItemIsSelectable)
+                    it_chk.setCheckState(Qt.CheckState.Unchecked)
+                else:
+                    it_chk.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    it_chk.setCheckState(
+                        Qt.CheckState.Checked if c.inf_path in self._checked_paths else Qt.CheckState.Unchecked
+                    )
+                if c.sha256_ok is True:
+                    int_txt = "SHA-256 OK"
+                elif c.sha256_ok is False:
+                    int_txt = "SHA-256 FEHLER"
+                else:
+                    int_txt = "Ordner (.inf)"
+                tip_imp = format_tooltip([
+                    disp,
+                    f"Kategorie: {cat_de}",
+                    f"Version: {c.version or '-'}",
+                    f"Anbieter: {c.provider or '-'}",
+                    f"Integrität: {int_txt}",
+                ])
+                self.tbl_candidates.setItem(r, 0, it_chk)
+                for col_idx, col_val in (
+                    (1, disp),
+                    (2, cat_de),
+                    (3, c.version or "-"),
+                    (4, c.provider or "-"),
+                ):
+                    it_col = QTableWidgetItem(col_val)
+                    it_col.setToolTip(tip_imp)
+                    self.tbl_candidates.setItem(r, col_idx, it_col)
+
+                it_int = QTableWidgetItem(int_txt)
+                it_int.setToolTip(tip_imp)
+                if c.sha256_ok is True:
+                    it_int.setForeground(QColor(pal["ok"]))
+                elif c.sha256_ok is False:
+                    it_int.setForeground(QColor(pal["danger"]))
+                self.tbl_candidates.setItem(r, 5, it_int)
+        finally:
+            self._syncing_checks = False
+        self._update_import_btn()
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._syncing_checks or item.column() != 0:
+            return
+        row = item.row()
+        if 0 <= row < len(self._visible_candidates):
+            c = self._visible_candidates[row]
+            if c.sha256_ok is False:
+                return
+            if item.checkState() == Qt.CheckState.Checked:
+                self._checked_paths.add(c.inf_path)
+            else:
+                self._checked_paths.discard(c.inf_path)
+            self._update_import_btn()
+
+    def _set_visible_checked(self, checked: bool) -> None:
+        self._syncing_checks = True
+        try:
+            for r, c in enumerate(self._visible_candidates):
+                if c.sha256_ok is False:
+                    continue
+                if checked:
+                    self._checked_paths.add(c.inf_path)
+                else:
+                    self._checked_paths.discard(c.inf_path)
+                it = self.tbl_candidates.item(r, 0)
+                if it is not None:
+                    it.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        finally:
+            self._syncing_checks = False
+        self._update_import_btn()
+
+    def _update_import_btn(self) -> None:
+        cnt = len(self._checked_paths)
+        self.btn_import.setText(f"Ausgewählte importieren ({cnt})")
+        self.btn_import.setEnabled(cnt > 0)
+
+    def _accept_import(self) -> None:
+        self.selected_candidates = [
+            c for c in self._all_candidates if c.inf_path in self._checked_paths and c.sha256_ok is not False
+        ]
+        if self.selected_candidates:
             self.accept()

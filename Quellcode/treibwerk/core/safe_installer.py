@@ -11,10 +11,13 @@ Sicherheitskette bei JEDER Installation:
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +58,12 @@ from treibwerk.core.scanner import (
     scan_oem_driver_packages,
     scan_problem_devices_map,
 )
+from treibwerk.core.preflight_verifier import (
+    _expand_compressed_file_to_dir,
+    _find_file_case_insensitive,
+    _is_compressed_driver_file,
+    _is_ms_signed_redistributable_helper,
+)
 from treibwerk.core.vendor_drivers import verify_vendor_installer_exe
 from treibwerk.core.whql_crypto import verify_driver_package_whql
 from treibwerk.models import (
@@ -86,6 +95,116 @@ class InstallSessionResult:
     rolled_back: bool = False
     installed_update_ids: list[str] = field(default_factory=list)
     installed_oem_infs: list[str] = field(default_factory=list)
+
+
+def _select_printer_model_and_port(report: PreFlightReport) -> tuple[str, str]:
+    """Ermittelt aus PreFlightReport den exakten Druckertreiber-Modellnamen und Portnamen."""
+    parsed = report.parsed_inf
+    if not parsed or not parsed.models:
+        return "", ""
+
+    def _norm_hwid(val: str) -> str:
+        s = (val or "").strip().upper()
+        for prefix in ("USBPRINT\\", "WSDPRINT\\", "LPTENUM\\", "PSA_"):
+            if s.startswith(prefix):
+                s = s[len(prefix):]
+        return s
+
+    dev_hwids_norm: set[str] = set()
+    port_name = ""
+    for dev in (report.matched_devices or []):
+        for h in (dev.hardware_ids + dev.compatible_ids):
+            nh = _norm_hwid(h)
+            if nh:
+                dev_hwids_norm.add(nh)
+        inst = (dev.instance_id or "").strip()
+        if not port_name and inst.upper().startswith("SWD\\PRINTENUM\\"):
+            tail = inst[len("SWD\\PRINTENUM\\"):].strip()
+            if tail and not tail.upper().startswith("LOCALPRINTQUEUE"):
+                port_name = tail
+
+    if dev_hwids_norm:
+        for desc, hwid in parsed.models:
+            if _norm_hwid(hwid) in dev_hwids_norm and desc.strip():
+                return desc.strip(), port_name
+
+    for desc, _hwid in parsed.models:
+        if desc.strip():
+            return desc.strip(), port_name
+    return "", port_name
+
+
+def bind_installed_printer_driver(
+    report: PreFlightReport,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[bool, str]:
+    """Registriert einen frisch gestagten Druckertreiber im Spooler und stellt IPP-/WSD-Warteschlangen um."""
+    if not report.parsed_inf or (report.parsed_inf.inf_class or "").strip().lower() != "printer":
+        return False, "Kein Drucker-Treiberpaket."
+
+    driver_name, port_name = _select_printer_model_and_port(report)
+    if not driver_name:
+        return False, "Kein eindeutiger Druckermodell-Name in der INF-Datei gefunden."
+
+    if progress_cb:
+        progress_cb(f"Richte Druckertreiber '{driver_name}' im Windows-Spooler ein...")
+
+    # Modellkern für Namens-Fallback (z.B. 'MFC-J4420DW' aus 'Brother MFC-J4420DW Printer'; Hersteller-Token vermeiden)
+    skip_words = {"printer", "series", "class", "driver", "print", "mfp", "inkjet", "laser"}
+    tokens = [t for t in re.split(r"[\s_]+", driver_name) if t and t.lower() not in skip_words]
+    digit_tokens = [t for t in tokens if any(ch.isdigit() for ch in t) and len(t) >= 4]
+    if digit_tokens:
+        model_core = max(digit_tokens, key=len)
+    elif len(tokens) > 1:
+        model_core = max(tokens[1:], key=len)
+    else:
+        model_core = tokens[0] if tokens else driver_name
+
+    payload_b64 = base64.b64encode(
+        json.dumps(
+            {
+                "driver_name": driver_name,
+                "port_name": port_name,
+                "model_core": model_core,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).decode("ascii")
+
+    script = rf"""
+$cfg = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{payload_b64}')) | ConvertFrom-Json
+$drv = [string]$cfg.driver_name
+$port = [string]$cfg.port_name
+$core = [string]$cfg.model_core
+$updated = @()
+Add-PrinterDriver -Name $drv -ErrorAction Stop
+$printers = @(Get-Printer -ErrorAction SilentlyContinue)
+$portMatches = @($printers | Where-Object {{ $port -and ([string]$_.PortName -ieq $port) }})
+$targets = if ($portMatches.Count -gt 0) {{ $portMatches }} else {{
+    @($printers | Where-Object {{
+        $isGen = ([string]$_.DriverName -like '*IPP Class Driver*' -or [string]$_.DriverName -like '*Point and Print*')
+        $hasCore = ($core -and $core.Length -ge 4 -and ([string]$_.Name).IndexOf($core, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        $isGen -and $hasCore
+    }})
+}}
+foreach ($p in $targets) {{
+    if ([string]$p.DriverName -ine $drv) {{
+        Set-Printer -Name $p.Name -DriverName $drv -ErrorAction Stop
+        $updated += [string]$p.Name
+    }}
+}}
+@{{ ok = $true; driver = $drv; updated = $updated }} | ConvertTo-Json -Depth 3
+"""
+    rc, data, err = run_powershell_json(script, timeout=60)
+    if rc != 0 or not isinstance(data, dict) or not data.get("ok"):
+        return False, f"Drucker-Spooler-Anbindung fehlgeschlagen: {err or 'Unbekannter Fehler'}"
+
+    updated_queues = data.get("updated") or []
+    if isinstance(updated_queues, str):
+        updated_queues = [updated_queues]
+    if updated_queues:
+        return True, f"Druckertreiber '{driver_name}' aktiviert für: {', '.join(updated_queues)}."
+    return True, f"Druckertreiber '{driver_name}' im Windows Print Spooler registriert."
 
 
 def install_verified_inf_package(
@@ -143,20 +262,51 @@ def install_verified_inf_package(
     seen_recheck = {str(inf_path.resolve()).lower()}
     for pe_res in (report.pe_results or []):
         bp = Path(pe_res.file_path)
-        if bp.is_file():
-            key = str(bp.resolve()).lower()
-            if key not in seen_recheck:
-                seen_recheck.add(key)
-                recheck_files.append(bp)
-    if len(recheck_files) == 1:
+        if not bp.is_file():
+            res.summary = f"INSTALLATION BLOCKIERT: Geprüfte Binärdatei fehlt ({bp.name})!"
+            if audit_db:
+                audit_db.log("INSTALL", "Blockiert (TOCTOU Datei fehlt)", inf_path.name, res.summary, "ERROR")
+            return res
+        key = str(bp.resolve()).lower()
+        if key not in seen_recheck:
+            seen_recheck.add(key)
+            recheck_files.append(bp)
+    if report.parsed_inf and report.parsed_inf.referenced_files:
+        pkg_dir = inf_path.parent
+        for rf in report.parsed_inf.referenced_files:
+            if not rf:
+                continue
+            bp = _find_file_case_insensitive(pkg_dir, rf)
+            if bp is not None and bp.is_file():
+                key = str(bp.resolve()).lower()
+                if key not in seen_recheck:
+                    seen_recheck.add(key)
+                    recheck_files.append(bp)
+    if len(recheck_files) == 1 and len(list(inf_path.parent.glob("*.inf"))) <= 1:
         for bp in sorted(inf_path.parent.rglob("*")):
             if bp.is_file() and bp.suffix.lower() in (".sys", ".dll", ".exe"):
+                if _is_ms_signed_redistributable_helper(bp):
+                    continue
                 key = str(bp.resolve()).lower()
                 if key not in seen_recheck:
                     seen_recheck.add(key)
                     recheck_files.append(bp)
 
-    recheck = verify_driver_package_whql(cat_p, recheck_files)
+    toctou_exp_dir: Optional[Path] = None
+    try:
+        comp_indices = [i for i, fp in enumerate(recheck_files) if _is_compressed_driver_file(fp)]
+        if comp_indices:
+            stg_root = get_staging_dir()
+            stg_root.mkdir(parents=True, exist_ok=True)
+            toctou_exp_dir = Path(tempfile.mkdtemp(prefix="tw_toctou_", dir=str(stg_root)))
+            for idx_pos in comp_indices:
+                exp_p = _expand_compressed_file_to_dir(recheck_files[idx_pos], toctou_exp_dir / str(idx_pos))
+                if exp_p is not None:
+                    recheck_files[idx_pos] = exp_p
+        recheck = verify_driver_package_whql(cat_p, recheck_files)
+    finally:
+        if toctou_exp_dir is not None:
+            shutil.rmtree(toctou_exp_dir, ignore_errors=True)
     if not recheck.is_whql_certified:
         res.summary = f"INSTALLATION BLOCKIERT: Erneute WHQL-Prüfung fehlgeschlagen ({recheck.status_message})"
         if audit_db:
@@ -228,14 +378,34 @@ def install_verified_inf_package(
     res.details = (stdout + "\n" + stderr).strip()
     res.installed_oem_infs = sorted(set(re.findall(r"\boem\d+\.inf\b", res.details, re.IGNORECASE)))
 
+    is_printer_pkg = bool(
+        report.parsed_inf and (report.parsed_inf.inf_class or "").strip().lower() == "printer"
+    )
+    printer_bound = False
+
     if rc == 259:
-        res.success = False
-        res.summary = (
-            f"Kein Gerät aktualisiert (Code 259): '{inf_path.name}' ist bereits aktuell oder passt zu keinem Gerät."
-        )
-        if audit_db:
-            audit_db.log("INSTALL", "Nicht angewendet (Code 259)", inf_path.name, res.details[:500], "WARNING")
-        return res
+        if is_printer_pkg:
+            # WSD-/IPP-Drucker melden bei pnputil /install häufig Code 259, obwohl das Paket im DriverStore gestaged ist
+            rc2, out2, err2 = run_cmd(["pnputil.exe", "/add-driver", str(inf_path)], timeout=120)
+            extra_txt = (out2 + "\n" + err2).strip()
+            if extra_txt:
+                res.details = (res.details + "\n" + extra_txt).strip()
+                extra_oems = re.findall(r"\boem\d+\.inf\b", extra_txt, re.IGNORECASE)
+                res.installed_oem_infs = sorted({*res.installed_oem_infs, *extra_oems})
+            if rc2 in (0, 3010):
+                p_ok, p_msg = bind_installed_printer_driver(report, progress_cb=progress_cb)
+                if p_ok:
+                    printer_bound = True
+                    res.details = (res.details + "\n" + p_msg).strip()
+                    rc = rc2
+        if rc == 259:
+            res.success = False
+            res.summary = (
+                f"Kein Gerät aktualisiert (Code 259): '{inf_path.name}' ist bereits aktuell oder passt zu keinem Gerät."
+            )
+            if audit_db:
+                audit_db.log("INSTALL", "Nicht angewendet (Code 259)", inf_path.name, res.details[:500], "WARNING")
+            return res
 
     if rc not in (0, 3010):
         res.success = False
@@ -243,6 +413,12 @@ def install_verified_inf_package(
         if audit_db:
             audit_db.log("INSTALL", "Installation fehlgeschlagen", inf_path.name, res.details[:500], "ERROR")
         return res
+
+    if is_printer_pkg and not printer_bound:
+        p_ok, p_msg = bind_installed_printer_driver(report, progress_cb=progress_cb)
+        if p_msg:
+            prefix = "" if p_ok else "Hinweis Spooler-Anbindung: "
+            res.details = (res.details + "\n" + prefix + p_msg).strip()
 
     res.needs_reboot = rc == 3010
     res.success = True
@@ -1135,6 +1311,10 @@ def install_downloaded_batch(
             f"{failed_count} fehlgeschlagen"
             + (" (Neustart empfohlen)." if combined.needs_reboot else ".")
         )
+    elif installed_count == 0 and failed_count > 0:
+        combined.summary = (
+            f"Installation fehlgeschlagen: Keines der {total} WHQL-Treiberpaket(e) konnte installiert werden."
+        )
     else:
         combined.summary = (
             f"Installation abgeschlossen: {installed_count} von {total} WHQL-Treiberpaket(en) installiert"
@@ -1144,7 +1324,7 @@ def install_downloaded_batch(
     if transfer_cb:
         transfer_cb(
             TransferProgress(
-                phase="DONE",
+                phase="ERROR" if (installed_count == 0 and failed_count > 0) else "DONE",
                 current_file_index=total,
                 total_files=total,
                 downloaded_files=total,

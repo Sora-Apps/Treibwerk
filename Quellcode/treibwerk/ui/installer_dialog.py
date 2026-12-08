@@ -443,7 +443,10 @@ class InstallerWizardDialog(QDialog):
 
     def _on_finished(self, result_obj: object) -> None:
         self._closing_locked = False
+        w = self._worker
         self._worker = None
+        if w is not None:
+            w.wait(5000)
         if not isinstance(result_obj, InstallResult):
             self.stack.setCurrentIndex(0)
             return
@@ -473,7 +476,10 @@ class InstallerWizardDialog(QDialog):
 
     def _on_failed(self, err_msg: str) -> None:
         self._closing_locked = False
+        w = self._worker
         self._worker = None
+        if w is not None:
+            w.wait(5000)
         self.stack.setCurrentIndex(0)
         QMessageBox.critical(self, "Einrichtung fehlgeschlagen", err_msg)
 

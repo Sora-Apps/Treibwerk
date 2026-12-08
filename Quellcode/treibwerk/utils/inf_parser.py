@@ -185,6 +185,12 @@ def parse_inf_file(inf_path: str | Path) -> ParsedInfInfo:
         info.syntax_errors.append("Pflichtsektion [Version] fehlt in der INF-Datei.")
         return info
 
+    info.has_add_software = any(
+        re.match(r"^addsoftware\s*=", line, re.IGNORECASE)
+        for lines in sections.values()
+        for line in lines
+    )
+
     strings = _build_string_table(sections)
 
     # --- 1. [Version] auswerten ---
@@ -223,6 +229,9 @@ def parse_inf_file(inf_path: str | Path) -> ParsedInfInfo:
         elif key in host_cat_keys:
             if val and val not in catalogs_host:
                 catalogs_host.append(val)
+        elif key == "catalogfile.nt":
+            if val and val not in catalogs_generic:
+                catalogs_generic.append(val)
         elif key.startswith("catalogfile."):
             if val and val not in catalogs_other:
                 catalogs_other.append(val)
@@ -279,16 +288,17 @@ def parse_inf_file(inf_path: str | Path) -> ParsedInfInfo:
                 info.models.append((dev_desc, hwid_clean))
 
     # --- 3. [SourceDisksFiles*] (nur Host-Architektur + generische Sektion) ---
-    foreign_sdf_suffixes = (
-        (".x86", ".ntx86", ".i386", ".amd64", ".ntamd64", ".ia64")
+    foreign_sdf_tokens = (
+        {"x86", "ntx86", "i386", "amd64", "ntamd64", "ia64", "ntia64"}
         if "ARM" in arch_machine
-        else (".x86", ".ntx86", ".i386", ".ia64", ".arm", ".arm64", ".ntarm64")
+        else {"x86", "ntx86", "i386", "ia64", "ntia64", "arm", "ntarm", "arm64", "ntarm64"}
     )
     ref_files: list[str] = []
     seen_files: set[str] = set()
     for sec_name, lines in sections.items():
         if sec_name == "sourcedisksfiles" or sec_name.startswith("sourcedisksfiles."):
-            if any(sec_name.endswith(sfx) for sfx in foreign_sdf_suffixes):
+            sec_tokens = {tok.strip() for tok in sec_name.split(".")[1:] if tok.strip()}
+            if sec_tokens & foreign_sdf_tokens:
                 continue
             for line in lines:
                 if "=" not in line:

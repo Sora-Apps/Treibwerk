@@ -189,6 +189,7 @@ class ParsedInfInfo:
     models: list[tuple[str, str]] = field(default_factory=list)  # (device_desc, hwid)
     syntax_errors: list[str] = field(default_factory=list)
     encoding: str = "utf-8"
+    has_add_software: bool = False
 
 
 @dataclass

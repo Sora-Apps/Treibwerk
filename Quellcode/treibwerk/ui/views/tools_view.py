@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
 from treibwerk.config import CM_PROBLEM_CODES_DE, get_class_display_name_de
 from treibwerk.core.hardware_id_resolver import format_device_with_hardware_hint
 from treibwerk.core.game_components import GameComponentInfo
+from treibwerk.core.monitor_color import MonitorColorInfo
 from treibwerk.core.scanner import SystemInventory
 from treibwerk.core.wu_driver_policy import get_wu_driver_block_status
 from treibwerk.models import CleanupAssessment, DeviceInfo, SystemHealthReport, format_bytes_de
@@ -92,6 +93,7 @@ class ToolsView(QWidget):
 
     request_refresh_components = pyqtSignal()
     request_install_component = pyqtSignal(object)   # GameComponentInfo
+    request_install_all_missing_components = pyqtSignal()
     request_rescan_hardware = pyqtSignal()
     request_restart_audio = pyqtSignal()
     request_flush_network = pyqtSignal()
@@ -100,8 +102,12 @@ class ToolsView(QWidget):
     request_install_local_inf = pyqtSignal(str)
     request_export_html = pyqtSignal()
     request_export_json = pyqtSignal()
-    request_unignore_update = pyqtSignal(str)        # key
-    request_clear_ignored = pyqtSignal()
+    request_refresh_monitors = pyqtSignal()
+    request_apply_edid_profile = pyqtSignal(object)
+    request_apply_all_edid_profiles = pyqtSignal()
+    request_import_color_profile = pyqtSignal(object, str)
+    request_reset_color_profile = pyqtSignal(object)
+    request_open_color_cpl = pyqtSignal()
     navigate_to = pyqtSignal(int)
 
     def __init__(
@@ -112,6 +118,12 @@ class ToolsView(QWidget):
         super().__init__(parent)
         self.cleaner_view = cleaner_view
         self._components: list[GameComponentInfo] = []
+        self._comp_buttons: list[QPushButton] = []
+        self._comp_busy: bool = False
+        self._last_problem_devices: list[DeviceInfo] = []
+        self._last_incompatible_rows: list[dict[str, str]] = []
+        self._monitors_color: list[MonitorColorInfo] = []
+        self._monitors_busy: bool = False
         self._tiles: list[_ToolTileFrame] = []
         self._theme_mode: str = "dark"
 
@@ -134,6 +146,8 @@ class ToolsView(QWidget):
         self.tools_stack.addWidget(self._build_offline_page())
         # Seite 5: Systeminformationen
         self.tools_stack.addWidget(self._build_sysinfo_page())
+        # Seite 6: Anzeige & Farbprofile
+        self.tools_stack.addWidget(self._build_display_color_page())
 
         # Kompatibilitäts-Tabelle für Ignorierte Treiber (auch über SettingsDialog verwaltbar)
         self.tbl_ignored = QTableWidget(0, 5)
@@ -206,7 +220,7 @@ class ToolsView(QWidget):
             (_ToolTileFrame("incompatible", "Inkompatible Treiber", "Fehlende WHQL-Signaturen & Konflikte erkennen"), lambda: self.open_subpage(3)),
             (_ToolTileFrame("audio", "Audiodienst neu starten", "Windows-Audiosrv sauber neu initialisieren"), self.request_restart_audio.emit),
             (_ToolTileFrame("network", "Netzwerk & DNS leeren", "DNS-Resolver-Cache per ipconfig /flushdns leeren"), self.request_flush_network.emit),
-            (_ToolTileFrame("resolution", "Anzeige & Skalierung", "Bildschirmauflösung prüfen & Anzeigemenü öffnen"), self.request_fix_resolution.emit),
+            (_ToolTileFrame("resolution", "Anzeige & Farbprofile", "Monitor-Farbprofile (EDID/ICC), Auflösung & Anzeigemenü"), self._open_display_color_page),
             (_ToolTileFrame("sysinfo", "Systeminformationen", "Hardware, HVCI, Secure Boot & Berichte anzeigen"), lambda: self.open_subpage(5)),
         )
         for idx, (tile, cb) in enumerate(diag_tiles):
@@ -250,18 +264,25 @@ class ToolsView(QWidget):
         lay.addWidget(
             self._make_subpage_header(
                 "Fehlende Spiel-DLLs & Laufzeiten",
-                "Offizielle Microsoft-Spielkomponenten (VC++, DirectX, .NET, Vulkan & OpenAL).",
+                "Offizielle Laufzeiten & Codecs (VC++ 2005–2026, DirectX, .NET 6–10, Java, WebView2, XNA, OpenAL, PhysX & K-Lite).",
             )
         )
 
         c_hdr = QHBoxLayout()
-        self.lbl_comp_summary = QLabel("Prüfe installierte Spiel- und Laufzeitkomponenten...")
+        self.lbl_comp_summary = QLabel("Prüfe installierte Laufzeitkomponenten...")
         self.lbl_comp_summary.setProperty("role", "muted")
+        self.lbl_comp_summary.setWordWrap(True)
         c_hdr.addWidget(self.lbl_comp_summary, 1)
 
-        btn_recheck = QPushButton("Status neu prüfen")
-        btn_recheck.clicked.connect(self.request_refresh_components.emit)
-        c_hdr.addWidget(btn_recheck)
+        self.btn_install_all_missing = QPushButton("Alle fehlenden installieren")
+        self.btn_install_all_missing.setProperty("variant", "primary")
+        self.btn_install_all_missing.setEnabled(False)
+        self.btn_install_all_missing.clicked.connect(self.request_install_all_missing_components.emit)
+        c_hdr.addWidget(self.btn_install_all_missing)
+
+        self.btn_recheck = QPushButton("Status neu prüfen")
+        self.btn_recheck.clicked.connect(self.request_refresh_components.emit)
+        c_hdr.addWidget(self.btn_recheck)
         lay.addLayout(c_hdr)
 
         self.tbl_components = QTableWidget(0, 5)
@@ -275,7 +296,7 @@ class ToolsView(QWidget):
         self.tbl_components.setWordWrap(False)
         chdr = self.tbl_components.horizontalHeader()
         chdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self.tbl_components.setColumnWidth(0, 230)
+        self.tbl_components.setColumnWidth(0, 285)
         chdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         chdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         self.tbl_components.setColumnWidth(2, 130)
@@ -657,18 +678,52 @@ class ToolsView(QWidget):
         dark = self._theme_mode != "light"
         for tile in self._tiles:
             tile.update_icon(dark_mode=dark)
+        pal = get_palette(self._theme_mode)
         last_score = getattr(self, "_last_health_score", None)
         if last_score is not None:
-            pal = get_palette(self._theme_mode)
             score_col = pal["ok"] if last_score >= 85 else (pal["warn"] if last_score >= 60 else pal["danger"])
             self.sc_score.lbl_value.setStyleSheet(f"font-size: 22px; font-weight: 700; color: {score_col};")
+        if self._components:
+            self.set_components(self._components)
+        if self._last_problem_devices:
+            self.set_problem_devices(self._last_problem_devices)
+        if self._last_incompatible_rows:
+            self.set_incompatible_drivers(self._last_incompatible_rows)
+        if self._monitors_color:
+            self.set_monitors_color_info(self._monitors_color)
+
+    def set_components_busy(self, busy: bool, status_text: str = "") -> None:
+        self._comp_busy = bool(busy)
+        self.btn_recheck.setEnabled(not self._comp_busy)
+        missing_installable = [c for c in self._components if not c.installed and (c.winget_id or c.download_url)]
+        self.btn_install_all_missing.setEnabled((not self._comp_busy) and bool(missing_installable))
+        for btn in self._comp_buttons:
+            btn.setEnabled(not self._comp_busy)
+        if status_text:
+            self.lbl_comp_summary.setText(status_text)
+        elif not self._comp_busy and self._components:
+            installed_cnt = sum(1 for c in self._components if c.installed)
+            self.lbl_comp_summary.setText(f"{installed_cnt} von {len(self._components)} Runtimes installiert.")
 
     def set_components(self, components: list[GameComponentInfo]) -> None:
         self._components = list(components)
+        self._comp_buttons.clear()
+        pal = get_palette(self._theme_mode)
         installed_cnt = sum(1 for c in self._components if c.installed)
-        self.lbl_comp_summary.setText(
-            f"{installed_cnt} von {len(self._components)} Spiel-/Systemkomponenten installiert."
-        )
+        missing_installable = [c for c in self._components if not c.installed and (c.winget_id or c.download_url)]
+        if not self._comp_busy:
+            self.lbl_comp_summary.setText(
+                f"{installed_cnt} von {len(self._components)} Runtimes installiert."
+            )
+        if missing_installable:
+            self.btn_install_all_missing.setText(
+                f"Alle fehlenden installieren ({len(missing_installable)})"
+            )
+            self.btn_install_all_missing.setEnabled(not self._comp_busy)
+        else:
+            self.btn_install_all_missing.setText("Alle Runtimes installiert")
+            self.btn_install_all_missing.setEnabled(False)
+        self.btn_recheck.setEnabled(not self._comp_busy)
         self.tbl_components.setRowCount(len(self._components))
         for r, comp in enumerate(self._components):
             it_name = QTableWidgetItem(comp.name)
@@ -676,7 +731,7 @@ class ToolsView(QWidget):
             self.tbl_components.setItem(r, 0, it_name)
 
             it_st = QTableWidgetItem(comp.status_text)
-            it_st.setForeground(QColor("#22A06B") if comp.installed else QColor("#D97706"))
+            it_st.setForeground(QColor(pal["ok"]) if comp.installed else QColor(pal["warn"]))
             self.tbl_components.setItem(r, 1, it_st)
 
             ver_txt = comp.installed_version or "-"
@@ -696,7 +751,9 @@ class ToolsView(QWidget):
                 else:
                     btn.setProperty("variant", "primary")
                 btn.setStyleSheet("padding: 4px 10px;")
+                btn.setEnabled(not self._comp_busy)
                 btn.clicked.connect(lambda _ch=False, item=comp: self.request_install_component.emit(item))
+                self._comp_buttons.append(btn)
 
                 cell_w = QWidget()
                 cell_lay = QHBoxLayout(cell_w)
@@ -705,11 +762,13 @@ class ToolsView(QWidget):
                 self.tbl_components.setCellWidget(r, 4, cell_w)
             else:
                 it_auto = QTableWidgetItem("Über Treiber")
-                it_auto.setForeground(QColor("#7E8696"))
+                it_auto.setForeground(QColor(pal["text_sec"]))
                 self.tbl_components.setItem(r, 4, it_auto)
             self.tbl_components.setRowHeight(r, 44)
 
     def set_problem_devices(self, problem_devices: list[DeviceInfo]) -> None:
+        self._last_problem_devices = list(problem_devices)
+        pal = get_palette(self._theme_mode)
         self.lbl_prob_hdr.setText(f"Erkannte Gerätefehler (nach Systemscan): {len(problem_devices)}")
         self.tbl_problems.setRowCount(len(problem_devices))
         for r, dev in enumerate(problem_devices):
@@ -729,7 +788,7 @@ class ToolsView(QWidget):
             self.tbl_problems.setItem(r, 0, it_name)
             self.tbl_problems.setItem(r, 1, QTableWidgetItem(cls_de))
             it_c = QTableWidgetItem(code_title)
-            it_c.setForeground(QColor("#C25B5B"))
+            it_c.setForeground(QColor(pal["danger"]))
             self.tbl_problems.setItem(r, 2, it_c)
             if dev.problem_code == 28 and dev.resolved_hardware_hint:
                 code_desc = f"{code_desc} ({dev.resolved_hardware_hint})"
@@ -738,6 +797,8 @@ class ToolsView(QWidget):
             self.tbl_problems.setItem(r, 3, it_d)
 
     def set_incompatible_drivers(self, rows: list[dict[str, str]]) -> None:
+        self._last_incompatible_rows = list(rows)
+        pal = get_palette(self._theme_mode)
         self.lbl_incomp_info.setText(
             f"{len(rows)} auffällige(r) oder nicht-WHQL-geprüfte(r) Treiber gefunden."
             if rows
@@ -751,7 +812,7 @@ class ToolsView(QWidget):
             self.tbl_incompatible.setItem(r, 1, QTableWidgetItem(cls_de))
             self.tbl_incompatible.setItem(r, 2, QTableWidgetItem(item.get("version", "-")))
             it_iss = QTableWidgetItem(item.get("issue", "-"))
-            it_iss.setForeground(QColor("#D97706"))
+            it_iss.setForeground(QColor(pal["warn"]))
             self.tbl_incompatible.setItem(r, 3, it_iss)
             self.tbl_incompatible.setItem(r, 4, QTableWidgetItem(item.get("recommendation", "-")))
 
@@ -896,3 +957,202 @@ class ToolsView(QWidget):
             self.tbl_ignored.setItem(r, 1, QTableWidgetItem(str(item.get("driver_class", "-"))))
             self.tbl_ignored.setItem(r, 2, QTableWidgetItem(str(item.get("version", "-"))))
             self.tbl_ignored.setItem(r, 3, QTableWidgetItem(str(item.get("ignored_at", "-"))))
+
+    def _open_display_color_page(self) -> None:
+        self.tools_stack.setCurrentIndex(6)
+        self.request_refresh_monitors.emit()
+
+    def _build_display_color_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        lay.addWidget(
+            self._make_subpage_header(
+                "Anzeige & Farbprofile",
+                "Monitor-Farbprofile (EDID → ICC v2.4), benutzerdefinierte .icm/.icc-Profile & Windows-Anzeigeeinstellungen",
+            )
+        )
+
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
+        self.lbl_monitors_summary = QLabel("Klicke auf „Aktualisieren“, um angeschlossene Monitore & Farbprofile auszulesen.")
+        self.lbl_monitors_summary.setProperty("role", "muted")
+        self.lbl_monitors_summary.setWordWrap(True)
+        top_bar.addWidget(self.lbl_monitors_summary, 1)
+
+        self.btn_monitors_refresh = QPushButton("Aktualisieren")
+        self.btn_monitors_refresh.setToolTip(format_tooltip("Monitore, EDID-Farbräume und aktive ICC-Profile neu auslesen."))
+        self.btn_monitors_refresh.clicked.connect(self.request_refresh_monitors.emit)
+        top_bar.addWidget(self.btn_monitors_refresh)
+
+        self.btn_monitors_all_edid = QPushButton("EDID-Profil für alle Monitore")
+        self.btn_monitors_all_edid.setProperty("variant", "primary")
+        self.btn_monitors_all_edid.setToolTip(
+            format_tooltip("Erstellt für jeden angeschlossenen Monitor aus seiner Hardware-EDID ein ICC-v2.4-Farbprofil und aktiviert es.")
+        )
+        self.btn_monitors_all_edid.clicked.connect(self.request_apply_all_edid_profiles.emit)
+        top_bar.addWidget(self.btn_monitors_all_edid)
+        lay.addLayout(top_bar)
+
+        self.tbl_monitors = QTableWidget(0, 5)
+        self.tbl_monitors.setHorizontalHeaderLabels(
+            ["Monitor", "Auflösung", "Farbraum (EDID)", "Aktives Farbprofil", "Quelle"]
+        )
+        self.tbl_monitors.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_monitors.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.tbl_monitors.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_monitors.setAlternatingRowColors(True)
+        self.tbl_monitors.verticalHeader().setVisible(False)
+        self.tbl_monitors.verticalHeader().setDefaultSectionSize(38)
+        hdr = self.tbl_monitors.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_monitors.itemSelectionChanged.connect(self._update_monitor_action_buttons)
+        lay.addWidget(self.tbl_monitors, 1)
+
+        action_bar = QHBoxLayout()
+        action_bar.setSpacing(8)
+        self.btn_mon_apply_edid = QPushButton("EDID-Profil aktivieren")
+        self.btn_mon_apply_edid.setToolTip(
+            format_tooltip("Erstellt für den gewählten Monitor ein passendes ICC-v2.4-Profil aus seinen EDID-Daten und aktiviert es.")
+        )
+        self.btn_mon_apply_edid.clicked.connect(self._emit_apply_edid_selected)
+        action_bar.addWidget(self.btn_mon_apply_edid)
+
+        self.btn_mon_import_icm = QPushButton(".icm/.icc importieren…")
+        self.btn_mon_import_icm.setToolTip(
+            format_tooltip("Validiert eine eigene .icm- oder .icc-Profildatei mit Windows mscms.dll und ordnet sie dem Monitor zu.")
+        )
+        self.btn_mon_import_icm.clicked.connect(self._pick_icm_profile)
+        action_bar.addWidget(self.btn_mon_import_icm)
+
+        self.btn_mon_reset = QPushButton("Standardprofil")
+        self.btn_mon_reset.setToolTip(
+            format_tooltip("Entfernt die explizite Farbprofil-Zuordnung und stellt den Windows-Standard (sRGB) wieder her.")
+        )
+        self.btn_mon_reset.clicked.connect(self._emit_reset_selected)
+        action_bar.addWidget(self.btn_mon_reset)
+        action_bar.addStretch(1)
+        lay.addLayout(action_bar)
+
+        sys_bar = QHBoxLayout()
+        sys_bar.setSpacing(8)
+        sys_bar.addStretch(1)
+
+        self.btn_mon_display_settings = QPushButton("Anzeigeeinstellungen")
+        self.btn_mon_display_settings.setToolTip(format_tooltip("Prüft die aktuelle Auflösung und öffnet die Windows-Anzeigeeinstellungen."))
+        self.btn_mon_display_settings.clicked.connect(self.request_fix_resolution.emit)
+        sys_bar.addWidget(self.btn_mon_display_settings)
+
+        self.btn_mon_color_cpl = QPushButton("Windows-Farbverwaltung")
+        self.btn_mon_color_cpl.setToolTip(format_tooltip("Öffnet das klassische Windows-Farbverwaltungsmenü (colorcpl.exe)."))
+        self.btn_mon_color_cpl.clicked.connect(self.request_open_color_cpl.emit)
+        sys_bar.addWidget(self.btn_mon_color_cpl)
+        lay.addLayout(sys_bar)
+
+        self._update_monitor_action_buttons()
+        return page
+
+    def selected_monitor(self) -> MonitorColorInfo | None:
+        row = self.tbl_monitors.currentRow()
+        if 0 <= row < len(self._monitors_color):
+            return self._monitors_color[row]
+        return None
+
+    def _update_monitor_action_buttons(self) -> None:
+        mon = self.selected_monitor()
+        has_sel = mon is not None
+        busy = self._monitors_busy
+        self.btn_monitors_refresh.setEnabled(not busy)
+        self.btn_monitors_all_edid.setEnabled((not busy) and any(m.edid is not None for m in self._monitors_color))
+        self.btn_mon_apply_edid.setEnabled((not busy) and has_sel and (mon.edid is not None))
+        self.btn_mon_import_icm.setEnabled((not busy) and has_sel)
+        self.btn_mon_reset.setEnabled(
+            (not busy)
+            and has_sel
+            and bool(mon.active_profile_name)
+            and not mon.active_profile_name.lower().startswith("srgb")
+        )
+
+    def _emit_apply_edid_selected(self) -> None:
+        mon = self.selected_monitor()
+        if mon is not None:
+            self.request_apply_edid_profile.emit(mon)
+
+    def _emit_reset_selected(self) -> None:
+        mon = self.selected_monitor()
+        if mon is not None:
+            self.request_reset_color_profile.emit(mon)
+
+    def _pick_icm_profile(self) -> None:
+        mon = self.selected_monitor()
+        if mon is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Farbprofil für {mon.friendly_name} wählen",
+            "",
+            "ICC-Farbprofile (*.icm *.icc)",
+        )
+        if path:
+            self.request_import_color_profile.emit(mon, path)
+
+    def set_monitors_busy(self, busy: bool, status_text: str = "") -> None:
+        self._monitors_busy = bool(busy)
+        self._update_monitor_action_buttons()
+        if status_text:
+            self.lbl_monitors_summary.setText(status_text)
+
+    def set_monitors_color_info(self, monitors: list[MonitorColorInfo]) -> None:
+        self._monitors_color = list(monitors)
+        pal = get_palette(self._theme_mode)
+        self.tbl_monitors.setRowCount(len(monitors))
+        with_edid = 0
+        custom_active = 0
+        for r, mon in enumerate(monitors):
+            if mon.edid is not None:
+                with_edid += 1
+            if mon.profile_source != "Windows Standard (sRGB)":
+                custom_active += 1
+
+            prim_tag = " (Hauptanzeige)" if mon.is_primary else ""
+            name_item = QTableWidgetItem(f"{mon.friendly_name}{prim_tag}")
+            name_item.setToolTip(
+                format_tooltip(
+                    f"Anzeige: {mon.display_name} · HWID: MONITOR\\{mon.pnp_id}\n{mon.icc_summary}"
+                )
+            )
+            self.tbl_monitors.setItem(r, 0, name_item)
+            self.tbl_monitors.setItem(r, 1, QTableWidgetItem(mon.resolution))
+
+            if mon.edid is not None:
+                gamut_txt = f"sRGB {mon.edid.srgb_coverage_pct:.0f}% · P3 {mon.edid.dci_p3_coverage_pct:.0f}% · γ{mon.edid.gamma:.2f}"
+            else:
+                gamut_txt = "Keine EDID"
+            self.tbl_monitors.setItem(r, 2, QTableWidgetItem(gamut_txt))
+
+            prof_item = QTableWidgetItem(mon.active_profile_name)
+            if mon.active_profile_path:
+                prof_item.setToolTip(format_tooltip(mon.active_profile_path))
+            self.tbl_monitors.setItem(r, 3, prof_item)
+
+            src_item = QTableWidgetItem(mon.profile_source)
+            if mon.profile_source == "Treibwerk EDID":
+                src_item.setForeground(QColor(pal["accent_light"]))
+            elif mon.profile_source == "OEM / Benutzer":
+                src_item.setForeground(QColor(pal["ok"]))
+            else:
+                src_item.setForeground(QColor(pal["text_muted"]))
+            self.tbl_monitors.setItem(r, 4, src_item)
+
+        if monitors and self.tbl_monitors.currentRow() < 0:
+            self.tbl_monitors.selectRow(0)
+
+        self.lbl_monitors_summary.setText(
+            f"{len(monitors)} aktive Monitore erkannt · {with_edid} mit EDID-Farbdaten · {custom_active} mit aktivem ICC-Profil"
+        )
+        self._update_monitor_action_buttons()

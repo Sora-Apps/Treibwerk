@@ -41,7 +41,7 @@ from treibwerk.models import (
     format_eta_de,
     format_speed_de,
 )
-from treibwerk.ui.dialogs import DriverDetailsDialog, UpToDateDevicesDialog
+from treibwerk.ui.dialogs import DriverDetailsDialog
 from treibwerk.ui.theme import (
     ElidedLabel,
     ToggleSwitch,
@@ -295,23 +295,20 @@ class UpdatesView(QWidget):
     request_open_preflight_for_item = pyqtSignal(object)
     request_ignore_candidate = pyqtSignal(object)                    # UpdateCandidate
     request_install_game_component = pyqtSignal(object)              # GameComponentInfo
-    request_open_sysinfo = pyqtSignal()
-    request_open_cleaner = pyqtSignal()
     request_system_reboot = pyqtSignal()
     request_backup_device = pyqtSignal(object)  # DeviceInfo
     navigate_to = pyqtSignal(int)
-    returned_to_start = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._candidates: list[UpdateCandidate] = []
         self._uptodate_devices: list[DeviceInfo] = []
-        self._uptodate_dialog: Optional[UpToDateDevicesDialog] = None
         self._disconnected_devices: list[DeviceInfo] = []
         self._game_components: list[GameComponentInfo] = []
         self._selected_ids: set[str] = set()
         self._queued_downloads: list[QueuedDriverDownload] = []
         self._cards: list[DriverCardWidget] = []
+        self._game_buttons: list[QPushButton] = []
         self._has_scanned: bool = False
         self._is_scanning: bool = False
         self._busy_mode: str = ""
@@ -443,7 +440,7 @@ class UpdatesView(QWidget):
 
         pre_root.addWidget(self.hero_card)
 
-        # 3 Klickbare Schnellkacheln unter dem Hero-Bereich
+        # 2 Klickbare Schnellkacheln unter dem Hero-Bereich
         tiles_row = QHBoxLayout()
         tiles_row.setSpacing(12)
 
@@ -455,14 +452,6 @@ class UpdatesView(QWidget):
         )
         self.tile_sources.clicked.connect(self._on_sources_tile_clicked)
 
-        self.tile_cleaner = _QuickTileFrame(
-            "clean_invalid",
-            "DriverStore-Bereinigung",
-            "Alte Pakete prüfen & entfernen",
-            "Mit Schutz für Peripherie & System",
-        )
-        self.tile_cleaner.clicked.connect(self.request_open_cleaner.emit)
-
         self.tile_vault = _QuickTileFrame(
             "backup",
             "Treiber-Rollback & Sicherung",
@@ -471,7 +460,7 @@ class UpdatesView(QWidget):
         )
         self.tile_vault.clicked.connect(lambda: self.navigate_to.emit(3))
 
-        for t in (self.tile_sources, self.tile_cleaner, self.tile_vault):
+        for t in (self.tile_sources, self.tile_vault):
             tiles_row.addWidget(t, 1)
         pre_root.addLayout(tiles_row)
 
@@ -639,21 +628,6 @@ class UpdatesView(QWidget):
         self.scroll_cards.setWidget(self.cards_container)
         res_lay.addWidget(self.scroll_cards, 1)
 
-        # --- 5. Kompakter Pop-Out-Auslöser: Aktuell (N Gerätetreiber) ---
-        up_hdr = QHBoxLayout()
-        self.btn_toggle_uptodate = QPushButton("Aktuell (0 Gerätetreiber) — Im Fenster öffnen ↗")
-        self.btn_toggle_uptodate.setProperty("variant", "ghost")
-        self.btn_toggle_uptodate.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_toggle_uptodate.setStyleSheet(
-            "text-align: left; font-weight: 600; padding: 7px 14px; font-size: 12px; border-radius: 8px;"
-        )
-        self.btn_toggle_uptodate.setEnabled(False)
-        self.btn_toggle_uptodate.setToolTip("Öffnet alle erkannten aktuellen Gerätetreiber in einem eigenen großen Fenster")
-        self.btn_toggle_uptodate.clicked.connect(self.open_uptodate_popout)
-        up_hdr.addWidget(self.btn_toggle_uptodate)
-        up_hdr.addStretch()
-        res_lay.addLayout(up_hdr)
-
         self.mode_stack.addWidget(res_page)
         self.mode_stack.setCurrentIndex(0)
 
@@ -758,15 +732,13 @@ class UpdatesView(QWidget):
 
     def set_theme_mode(self, mode: str) -> None:
         self._theme_mode = "light" if mode == "light" else "dark"
-        for t in (self.tile_sources, self.tile_cleaner, self.tile_vault):
+        for t in (self.tile_sources, self.tile_vault):
             t.set_theme_mode(self._theme_mode)
         for sw in (self.sw_auto_update, self.sw_auto_backup):
             if hasattr(sw, "set_theme_mode"):
                 sw.set_theme_mode(self._theme_mode)
         if self._has_scanned:
             self._update_hero_banner()
-        if self._uptodate_dialog is not None:
-            self._uptodate_dialog.apply_theme(self._theme_mode)
 
     def update_cockpit_counts(
         self,
@@ -776,12 +748,6 @@ class UpdatesView(QWidget):
         reclaim_bytes: int = 0,
         has_assessments: bool = False,
     ) -> None:
-        if has_assessments:
-            if cleanable_cnt > 0:
-                pkg_word = "Paket" if cleanable_cnt == 1 else "Pakete"
-                self.tile_cleaner.lbl_value.setText(f"{cleanable_cnt} {pkg_word} ({format_bytes_de(reclaim_bytes)})")
-            else:
-                self.tile_cleaner.lbl_value.setText("DriverStore sauber")
         b_word = "Sicherung" if backups_cnt == 1 else "Sicherungen"
         a_word = "Eintrag" if audit_cnt == 1 else "Einträge"
         self.tile_vault.lbl_value.setText(f"{backups_cnt} {b_word} · {audit_cnt} {a_word}")
@@ -815,9 +781,15 @@ class UpdatesView(QWidget):
             card.btn_upd.setEnabled(not busy)
             card.btn_more.setEnabled(not busy)
             card.chk.setEnabled(not busy)
+        for gbtn in self._game_buttons:
+            gbtn.setEnabled(not busy)
         if busy:
-            if status_text and not is_transfer:
-                self.lbl_scan_device.setText(status_text)
+            if status_text:
+                if is_transfer:
+                    self.transfer_card.setVisible(True)
+                    self.lbl_tf_detail.setText(status_text)
+                else:
+                    self.lbl_scan_device.setText(status_text)
             self.btn_update_all.setEnabled(False)
             self.btn_download_selected.setEnabled(False)
             self.btn_install_ready.setEnabled(False)
@@ -825,7 +797,7 @@ class UpdatesView(QWidget):
             self.pb_scan.setValue(0)
             self.lbl_scan_pct.setText("0 %")
             if status_text:
-                if is_transfer:
+                if mode == "transfer":
                     self.lbl_tf_detail.setText(status_text)
                 else:
                     self.lbl_scan_device.setText(status_text)
@@ -924,22 +896,6 @@ class UpdatesView(QWidget):
 
     def set_uptodate_devices(self, devices: list[DeviceInfo]) -> None:
         self._uptodate_devices = list(devices)
-        self._render_uptodate_table()
-        if self._uptodate_dialog is not None and self._uptodate_dialog.isVisible():
-            self._uptodate_dialog.set_devices(self._uptodate_devices)
-
-    def open_uptodate_popout(self) -> UpToDateDevicesDialog:
-        if self._uptodate_dialog is None:
-            self._uptodate_dialog = UpToDateDevicesDialog(self._uptodate_devices, parent=self.window())
-            self._uptodate_dialog.request_backup_device.connect(self.request_backup_device.emit)
-        else:
-            self._uptodate_dialog.set_devices(self._uptodate_devices)
-        if self._uptodate_dialog.isMinimized():
-            self._uptodate_dialog.showNormal()
-        self._uptodate_dialog.show()
-        self._uptodate_dialog.raise_()
-        self._uptodate_dialog.activateWindow()
-        return self._uptodate_dialog
 
     def set_disconnected_devices(self, devices: list[DeviceInfo]) -> None:
         self._disconnected_devices = list(devices)
@@ -955,7 +911,11 @@ class UpdatesView(QWidget):
         self._update_queue_buttons()
 
     def _missing_game_components(self) -> list[GameComponentInfo]:
-        return [c for c in self._game_components if not c.installed and (c.winget_id or c.download_url)]
+        return [
+            c
+            for c in self._game_components
+            if not c.installed and c.essential and (c.winget_id or c.download_url)
+        ]
 
     def _update_hero_banner(self) -> None:
         cnt = len(self._candidates)
@@ -999,11 +959,15 @@ class UpdatesView(QWidget):
         pending: bool,
         devices: Optional[list[str]] = None,
         reasons: Optional[list[str]] = None,
+        *,
+        force_show: bool = False,
     ) -> None:
         if not pending:
             self._reboot_dismissed = False
             self.reboot_banner.setVisible(False)
             return
+        if force_show:
+            self._reboot_dismissed = False
         if self._reboot_dismissed:
             return
         dev_list = [d for d in (devices or []) if d]
@@ -1056,6 +1020,7 @@ class UpdatesView(QWidget):
             card.setParent(None)
             card.deleteLater()
         self._cards.clear()
+        self._game_buttons.clear()
 
         while self.cards_layout.count() > 0:
             item = self.cards_layout.takeAt(0)
@@ -1148,6 +1113,7 @@ class UpdatesView(QWidget):
         btn.setFixedSize(98, 28)
         btn.setEnabled(not self._is_scanning)
         btn.clicked.connect(lambda _ch=False, item=comp: self.request_install_game_component.emit(item))
+        self._game_buttons.append(btn)
         lay.addWidget(btn)
         return row
 
@@ -1197,11 +1163,6 @@ class UpdatesView(QWidget):
 
     def _show_candidate_details(self, cand: UpdateCandidate) -> None:
         DriverDetailsDialog(cand, parent=self.window()).exec()
-
-    def _render_uptodate_table(self) -> None:
-        cnt = len(self._uptodate_devices)
-        self.btn_toggle_uptodate.setText(f"Aktuell ({cnt} Gerätetreiber) — Im Fenster öffnen ↗")
-        self.btn_toggle_uptodate.setEnabled(cnt > 0)
 
     def _on_master_check_clicked(self, checked: bool) -> None:
         if checked:

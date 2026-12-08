@@ -48,13 +48,19 @@ def set_wu_driver_block_status(
             0,
             winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY,
         ) as key:
-            winreg.SetValueEx(
-                key,
-                WU_POLICY_VALUE_NAME,
-                0,
-                winreg.REG_DWORD,
-                1 if block_drivers else 0,
-            )
+            if block_drivers:
+                winreg.SetValueEx(
+                    key,
+                    WU_POLICY_VALUE_NAME,
+                    0,
+                    winreg.REG_DWORD,
+                    1,
+                )
+            else:
+                try:
+                    winreg.DeleteValue(key, WU_POLICY_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
     except PermissionError:
         return (
             False,

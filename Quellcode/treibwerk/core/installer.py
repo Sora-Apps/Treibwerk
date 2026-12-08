@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import ctypes.wintypes
 import json
 import os
 import shutil
@@ -21,6 +22,7 @@ from typing import Callable, Optional
 
 from treibwerk.config import APP_NAME, APP_VERSION
 from treibwerk.core.portable_guard import _ps_quote, create_desktop_shortcut, get_user_desktop_dir
+from treibwerk.utils.win_process import run_powershell_text
 
 UNINSTALL_REG_SUBKEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Treibwerk"
 INSTALLED_MARKER_NAME = ".treibwerk_installed"
@@ -277,9 +279,14 @@ def has_saved_backups(install_dir: Path) -> bool:
         return False
 
 
+_MAX_INSTALL_ZIP_FILES = 10_000
+_MAX_INSTALL_ZIP_BYTES = 1024 * 1024 * 1024  # 1 GiB
+
+
 def _validate_zip_members(zf: zipfile.ZipFile, dst_resolved: Path) -> list[zipfile.ZipInfo]:
     files: list[zipfile.ZipInfo] = []
     has_exe = False
+    total_uncompressed = 0
     for info in zf.infolist():
         if info.is_dir():
             continue
@@ -294,7 +301,10 @@ def _validate_zip_members(zf: zipfile.ZipFile, dst_resolved: Path) -> list[zipfi
             raise ValueError(f"Zielpfad außerhalb des Installationsordners: {info.filename}")
         if "/".join(parts).lower() == "treibwerk.exe":
             has_exe = True
+        total_uncompressed += max(0, int(info.file_size))
         files.append(info)
+        if len(files) > _MAX_INSTALL_ZIP_FILES or total_uncompressed > _MAX_INSTALL_ZIP_BYTES:
+            raise ValueError("Programmpaket überschreitet das zulässige Datei- oder Größenlimit.")
 
     if not has_exe:
         raise ValueError("Das Programmpaket enthält keine Treibwerk.exe.")
@@ -350,6 +360,15 @@ def perform_installation(
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         members = _validate_zip_members(zf, dst)
+        # Treibwerk.exe zuletzt extrahieren, damit bei Abbruch kein EXE/_internal-Mismatch entsteht
+        members.sort(
+            key=lambda inf: (
+                1
+                if [p for p in inf.filename.replace("\\", "/").split("/") if p and p != "."] == ["Treibwerk.exe"]
+                or inf.filename.replace("\\", "/").strip("./").lower() == "treibwerk.exe"
+                else 0
+            )
+        )
 
         # Zielordner & portablen Daten-Ordner sofort anlegen (bestehende Daten bleiben erhalten!)
         dst.mkdir(parents=True, exist_ok=True)
@@ -387,7 +406,14 @@ def perform_installation(
                 tmp_path = out_path.with_suffix(".exe.tmp") if is_main_exe else out_path
                 try:
                     with zf.open(info, "r") as src_fp, open(tmp_path, "wb") as dst_fp:
-                        shutil.copyfileobj(src_fp, dst_fp, length=1024 * 256)
+                        while True:
+                            chunk = src_fp.read(1024 * 256)
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > _MAX_INSTALL_ZIP_BYTES:
+                                raise ValueError("Programmpaket überschreitet das zulässige Größenlimit.")
+                            dst_fp.write(chunk)
                     if is_main_exe:
                         os.replace(tmp_path, out_path)
                 except PermissionError as exc:
@@ -403,7 +429,6 @@ def perform_installation(
                 extracted_files += 1
                 if out_path.suffix.lower() == ".dll":
                     dll_count += 1
-                total_bytes += out_path.stat().st_size
                 if progress_cb is not None:
                     progress_cb(idx, total_files, parts[-1])
         except Exception:
@@ -637,15 +662,11 @@ def _find_other_running_instances(exe_path: Path) -> list[int]:
         "$procs | ForEach-Object { if ($_.ExecutablePath) { \"$($_.ProcessId)|$($_.ExecutablePath)\" } }"
     )
     try:
-        proc = subprocess.run(
-            [_powershell_exe_path(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-            capture_output=True,
-            text=True,
-            timeout=8,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        rc, stdout, _err = run_powershell_text(ps, timeout=8)
+        if rc != 0 and not stdout:
+            return []
         pids: list[int] = []
-        for line in (proc.stdout or "").splitlines():
+        for line in (stdout or "").splitlines():
             if "|" not in line:
                 continue
             pid_s, path_s = line.split("|", 1)
@@ -697,7 +718,10 @@ def perform_uninstall(
                 for raw_lnk in meta.get("shortcut_paths", []):
                     lnk_p = Path(str(raw_lnk))
                     if lnk_p.name.lower() == f"{APP_NAME.lower()}.lnk" and lnk_p.is_file():
-                        lnk_p.unlink()
+                        try:
+                            lnk_p.unlink()
+                        except OSError:
+                            continue
         except (OSError, ValueError, TypeError):
             pass
 
@@ -743,7 +767,15 @@ def wait_for_pid_exit(pid: int, timeout_s: float = 30.0) -> bool:
         return True
     SYNCHRONIZE = 0x00100000
     WAIT_OBJECT_0 = 0x00000000
-    kernel32 = ctypes.windll.kernel32
+    wt = ctypes.wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel32.OpenProcess.restype = wt.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel32.WaitForSingleObject.restype = wt.DWORD
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+
     handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
     if not handle:
         return True

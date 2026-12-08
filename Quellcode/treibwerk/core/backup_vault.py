@@ -7,16 +7,19 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from treibwerk.config import CM_PROBLEM_CODES_DE, get_backup_dir, get_data_root
+from treibwerk.config import APP_VERSION, CM_PROBLEM_CODES_DE, get_backup_dir, get_data_root
 from treibwerk.core.scanner import SystemInventory, query_device_active_driver
 from treibwerk.models import BackupEntry, DeviceInfo, DriverPackage, RollbackResult
 from treibwerk.utils.audit_db import AuditDatabase
+from treibwerk.utils.inf_parser import parse_inf_file
 from treibwerk.utils.win_process import is_admin, run_cmd, run_powershell_json, run_powershell_text
 
 
@@ -345,27 +348,40 @@ def export_network_drivers(
     for oem_inf, dev in net_oems.items():
         orig_stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(dev.original_inf_name or oem_inf).stem)
         sub = dest / f"{Path(oem_inf).stem}_{orig_stem}"
-        sub.mkdir(parents=True, exist_ok=True)
-        rc, out, err = run_cmd(["pnputil.exe", "/export-driver", oem_inf, str(sub)], timeout=90)
-        if rc == 0 and any(sub.rglob("*.inf")):
-            exported += 1
-            messages.append(f"OK: {dev.description} ({oem_inf})")
-        else:
-            failed += 1
-            shutil.rmtree(sub, ignore_errors=True)
-            detail = (err or out).strip() or "Keine .inf-Datei exportiert."
-            messages.append(f"Fehler bei {dev.description} ({oem_inf}): {detail}")
+        tmp_sub = Path(tempfile.mkdtemp(prefix=".tw_net_", dir=str(dest)))
+        try:
+            rc, out, err = run_cmd(["pnputil.exe", "/export-driver", oem_inf, str(tmp_sub)], timeout=90)
+            if rc == 0 and any(tmp_sub.rglob("*.inf")):
+                if sub.exists():
+                    shutil.rmtree(sub, ignore_errors=True)
+                shutil.move(str(tmp_sub), str(sub))
+                exported += 1
+                messages.append(f"OK: {dev.description} ({oem_inf})")
+            else:
+                failed += 1
+                shutil.rmtree(tmp_sub, ignore_errors=True)
+                detail = (err or out).strip() or "Keine .inf-Datei exportiert."
+                messages.append(f"Fehler bei {dev.description} ({oem_inf}): {detail}")
+        except Exception:
+            shutil.rmtree(tmp_sub, ignore_errors=True)
+            raise
 
     if exported > 0:
         bat = dest / "Install_Network_Drivers.bat"
-        bat.write_text(
-            "@echo off\n"
-            "echo === Treibwerk Offline-Netzwerktreiber-Installation ===\n"
-            "echo Bitte als Administrator ausfuehren!\n"
-            'pnputil.exe /add-driver "%~dp0*.inf" /subdirs /install\n'
-            "pause\n",
-            encoding="utf-8",
-        )
+        with open(bat, "w", encoding="utf-8", newline="\r\n") as bf:
+            bf.write(
+                "@echo off\n"
+                "setlocal\n"
+                "chcp 65001 >nul\n"
+                "net session >nul 2>&1 || (\n"
+                "  echo Bitte als Administrator ausfuehren!\n"
+                "  pause\n"
+                "  exit /b 1\n"
+                ")\n"
+                "echo === Treibwerk Offline-Netzwerktreiber-Installation ===\n"
+                'pnputil.exe /add-driver "%~dp0*.inf" /subdirs /install\n'
+                "pause\n"
+            )
     if audit_db:
         sev = "SUCCESS" if (exported > 0 and failed == 0) else ("WARNING" if exported > 0 else "ERROR")
         audit_db.log("BACKUP", "Offline-Netzwerktreiber exportiert", str(dest), "; ".join(messages) or "Keine aktiven OEM-Netzwerktreiber gefunden.", sev)
@@ -546,13 +562,6 @@ def resolve_broken_oem_infs_for_backup(
     device_state_fn: Optional[Callable[[str], Optional[dict[str, object]]]] = None,
 ) -> tuple[list[str], str, str]:
     """Ermittelt zu deinstallierende OEM-Treiber für ein Backup sowie den aktuell aktiven Gerätetreiber."""
-    broken: list[str] = []
-    seen: set[str] = set()
-    for oem in _normalize_oem_list(entry.replaced_by_infs):
-        if oem not in seen:
-            seen.add(oem)
-            broken.append(oem)
-
     active_driver_now = ""
     active_version_now = ""
 
@@ -564,9 +573,16 @@ def resolve_broken_oem_infs_for_backup(
         except Exception:
             live_state = None
 
+    live_matching_oems: set[str] = set()
     if live_state is not None:
         active_driver_now = str(live_state.get("driver_name") or "").strip()
         active_version_now = str(live_state.get("driver_version") or "").strip()
+        for m in (live_state.get("matching_oem_infs") or []):
+            ms = str(m).strip().lower()
+            if is_valid_oem_inf(ms):
+                live_matching_oems.add(ms)
+        if is_valid_oem_inf(active_driver_now):
+            live_matching_oems.add(active_driver_now.lower())
     elif current_devices:
         matched: Optional[DeviceInfo] = None
         if entry.device_instance_id:
@@ -583,6 +599,30 @@ def resolve_broken_oem_infs_for_backup(
         if matched is not None:
             active_driver_now = (matched.driver_name or "").strip()
             active_version_now = (matched.driver_version or "").strip()
+            if is_valid_oem_inf(active_driver_now):
+                live_matching_oems.add(active_driver_now.lower())
+            for md in getattr(matched, "matching_drivers", []) or []:
+                ms = (getattr(md, "driver_name", "") or "").strip().lower()
+                if is_valid_oem_inf(ms):
+                    live_matching_oems.add(ms)
+
+    other_device_oems: set[str] = set()
+    if current_devices:
+        want_inst = (entry.device_instance_id or "").strip().upper()
+        for dev in current_devices:
+            dev_inst = (dev.instance_id or "").strip().upper()
+            dev_drv = (dev.driver_name or "").strip().lower()
+            if is_valid_oem_inf(dev_drv) and (not want_inst or dev_inst != want_inst):
+                other_device_oems.add(dev_drv)
+
+    broken: list[str] = []
+    seen: set[str] = set()
+    for oem in _normalize_oem_list(entry.replaced_by_infs):
+        if oem in other_device_oems and oem not in live_matching_oems:
+            continue
+        if oem not in seen:
+            seen.add(oem)
+            broken.append(oem)
 
     if is_valid_oem_inf(active_driver_now):
         active_oem = active_driver_now.lower()
@@ -628,14 +668,6 @@ def rollback_to_backup(
 
     state_fn = device_state_fn or query_device_active_driver
 
-    if create_restore_point:
-        if progress_cb:
-            progress_cb("Erstelle Windows-Systemwiederherstellungspunkt vor Rollback...")
-        create_system_restore_point(
-            f"Treibwerk vor Rollback {entry.device_name or entry.published_inf}",
-            audit_db=audit_db,
-        )
-
     # --- Sonderfall: Ursprung war ein Windows-Inbox-Treiber ---
     if entry.backup_type == "INBOX_FALLBACK":
         broken_oems, _act_drv, _act_ver = resolve_broken_oem_infs_for_backup(
@@ -652,6 +684,14 @@ def rollback_to_backup(
             if audit_db:
                 audit_db.log("ROLLBACK", "Inbox-Rollback ohne Zielpaket", entry.label, msg, "WARNING")
             return RollbackResult(success=False, summary=msg, details=msg)
+
+        if create_restore_point:
+            if progress_cb:
+                progress_cb("Erstelle Windows-Systemwiederherstellungspunkt vor Rollback...")
+            create_system_restore_point(
+                f"Treibwerk vor Rollback {entry.device_name or entry.published_inf}",
+                audit_db=audit_db,
+            )
 
         logs: list[str] = []
         removed: list[str] = []
@@ -744,6 +784,14 @@ def rollback_to_backup(
         if audit_db:
             audit_db.log("ROLLBACK", "Rollback abgebrochen (keine INF)", entry.label, msg, "ERROR")
         return RollbackResult(success=False, summary=msg, details=msg)
+
+    if create_restore_point:
+        if progress_cb:
+            progress_cb("Erstelle Windows-Systemwiederherstellungspunkt vor Rollback...")
+        create_system_restore_point(
+            f"Treibwerk vor Rollback {entry.device_name or entry.published_inf}",
+            audit_db=audit_db,
+        )
 
     broken_oems, _act_drv, _act_ver = resolve_broken_oem_infs_for_backup(
         entry,
@@ -960,3 +1008,392 @@ def delete_backup_entry(
         audit_db.log("BACKUP", "Sicherung gelöscht", entry.label, entry.backup_path or entry.backup_id, "INFO")
 
     return True, f"Sicherung '{entry.label}' wurde entfernt."
+
+
+@dataclass
+class ExportedDriverCandidate:
+    """Ein aus einem Export- oder Treiberordner eingelesener Treiber für den Import."""
+    inf_path: str
+    folder_path: str
+    original_inf: str
+    display_name: str
+    class_name: str = ""
+    provider: str = ""
+    version: str = ""
+    driver_date: str = ""
+    sha256_ok: Optional[bool] = None
+    from_manifest: bool = False
+    published_inf: str = ""
+    sha256_manifest: dict[str, str] = field(default_factory=dict)
+
+
+def export_selected_drivers(
+    packages: list[DriverPackage],
+    target_dir: str | Path,
+    *,
+    device_names_by_inf: Optional[dict[str, str]] = None,
+    audit_db: Optional[AuditDatabase] = None,
+    progress_cb: Optional[Callable[[str], None]] = None,
+    exporter_fn: Optional[Callable[[str, Path], tuple[int, str, str]]] = None,
+) -> tuple[int, Path, list[str]]:
+    """Exportiert gezielt ausgewählte OEM-Treiberpakete inkl. SHA-256-Manifest & Batch-Skript."""
+    dest = Path(target_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    dev_map = {k.lower(): v for k, v in (device_names_by_inf or {}).items()}
+
+    exported = 0
+    messages: list[str] = []
+    manifest_packages: list[dict[str, object]] = []
+    seen_infs: set[str] = set()
+
+    for idx, pkg in enumerate(packages, start=1):
+        pub_inf = (pkg.published_name or "").strip()
+        if not is_valid_oem_inf(pub_inf) or pub_inf.lower() in seen_infs:
+            continue
+        seen_infs.add(pub_inf.lower())
+
+        orig_inf = (pkg.original_name or pub_inf).strip()
+        dev_name = dev_map.get(pub_inf.lower(), "")
+        safe_cls = re.sub(r"[^A-Za-z0-9._-]", "_", pkg.class_name or "Driver")[:28]
+        safe_orig = re.sub(r"[^A-Za-z0-9._-]", "_", Path(orig_inf).stem)[:36]
+        safe_pub = re.sub(r"[^A-Za-z0-9._-]", "_", Path(pub_inf).stem)[:20]
+        folder_name = f"{safe_cls}_{safe_orig}_{safe_pub}"
+        sub_dir = dest / folder_name
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".tw_exp_", dir=str(dest)))
+
+        if progress_cb:
+            progress_cb(f"[{idx}/{len(packages)}] Exportiere {orig_inf} ({pub_inf})...")
+
+        try:
+            if exporter_fn is not None:
+                rc, stdout, stderr = exporter_fn(pub_inf, tmp_dir)
+            else:
+                rc, stdout, stderr = run_cmd(["pnputil.exe", "/export-driver", pub_inf, str(tmp_dir)], timeout=120)
+
+            if rc != 0:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                messages.append(f"{orig_inf} ({pub_inf}): Fehler Code {rc} — {(stderr or stdout).strip()}")
+                continue
+
+            exported_infs = sorted(tmp_dir.rglob("*.inf"))
+            if not exported_infs:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                messages.append(f"{orig_inf} ({pub_inf}): Keine .inf-Datei im Exportordner.")
+                continue
+
+            if sub_dir.exists():
+                shutil.rmtree(sub_dir, ignore_errors=True)
+            shutil.move(str(tmp_dir), str(sub_dir))
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+        sha_map, file_count, total_size = build_sha256_manifest(sub_dir)
+        exported += 1
+        messages.append(f"OK: {orig_inf} ({pub_inf}) -> {folder_name}")
+        manifest_packages.append(
+            {
+                "folder": folder_name,
+                "published_inf": pub_inf,
+                "original_inf": orig_inf,
+                "class_name": pkg.class_name,
+                "provider": pkg.provider_name,
+                "version": pkg.driver_version,
+                "driver_date": pkg.driver_date,
+                "device_name": dev_name,
+                "file_count": file_count,
+                "total_size_bytes": total_size,
+                "sha256_manifest": sha_map,
+            }
+        )
+
+    if exported > 0:
+        manifest_path = dest / "treibwerk_export.json"
+        merged_by_folder: dict[str, dict[str, object]] = {}
+        if manifest_path.is_file():
+            try:
+                old_meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+                old_pkgs = old_meta.get("packages", []) if isinstance(old_meta, dict) else []
+                if isinstance(old_pkgs, list):
+                    for old_item in old_pkgs:
+                        if isinstance(old_item, dict):
+                            fn = str(old_item.get("folder") or "").strip()
+                            if fn and (dest / fn).is_dir():
+                                merged_by_folder[fn] = old_item
+            except Exception:
+                pass
+        for item in manifest_packages:
+            merged_by_folder[str(item["folder"])] = item
+
+        export_meta = {
+            "exported_at": datetime.now().isoformat(timespec="seconds"),
+            "app_version": APP_VERSION,
+            "packages": list(merged_by_folder.values()),
+        }
+        manifest_path.write_text(
+            json.dumps(export_meta, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        bat = dest / "Install_Exported_Drivers.bat"
+        with open(bat, "w", encoding="utf-8", newline="\r\n") as bf:
+            bf.write(
+                "@echo off\n"
+                "setlocal\n"
+                "chcp 65001 >nul\n"
+                "net session >nul 2>&1 || (\n"
+                "  echo Bitte als Administrator ausfuehren!\n"
+                "  pause\n"
+                "  exit /b 1\n"
+                ")\n"
+                "echo Installiere exportierte Treiber via pnputil...\n"
+                'pnputil.exe /add-driver "%~dp0*.inf" /subdirs /install\n'
+                "pause\n"
+            )
+
+    if audit_db:
+        audit_db.log(
+            "BACKUP",
+            "Gezielter Treiber-Export",
+            str(dest),
+            f"{exported} Treiberpaket(e) exportiert.\n" + "\n".join(messages[:20]),
+            "SUCCESS" if exported else "WARNING",
+        )
+    return exported, dest, messages
+
+
+def _verify_folder_sha256_manifest(
+    folder: Path,
+    sha_manifest: dict[str, object],
+    *,
+    required_inf: Optional[Path] = None,
+) -> bool:
+    if not folder.is_dir() or not isinstance(sha_manifest, dict) or not sha_manifest:
+        return False
+    folder_resolved = folder.resolve()
+    verified_paths: set[Path] = set()
+    for rel, expected_hash in sha_manifest.items():
+        try:
+            target = (folder / str(rel)).resolve()
+            if target == folder_resolved or not target.is_relative_to(folder_resolved) or not target.is_file():
+                return False
+            if sha256_file(target).lower() != str(expected_hash).strip().lower():
+                return False
+            verified_paths.add(target)
+        except OSError:
+            return False
+
+    if required_inf is not None:
+        try:
+            if required_inf.resolve() not in verified_paths:
+                return False
+        except OSError:
+            return False
+
+    for on_disk in folder_resolved.rglob("*"):
+        if on_disk.is_file():
+            try:
+                r_disk = on_disk.resolve()
+                if not r_disk.is_relative_to(folder_resolved) or r_disk not in verified_paths:
+                    return False
+            except OSError:
+                return False
+    return True
+
+
+def scan_importable_driver_folder(source_dir: str | Path) -> list[ExportedDriverCandidate]:
+    """Scannt einen Export- oder Treiberordner nach importierbaren INF-Paketen inkl. SHA-256-Prüfung."""
+    src = Path(source_dir)
+    if not src.is_dir():
+        return []
+
+    src_resolved = src.resolve()
+    candidates: list[ExportedDriverCandidate] = []
+    seen_infs: set[Path] = set()
+    manifest_dirs: set[Path] = set()
+    manifest_corrupt = False
+
+    manifest_file = src / "treibwerk_export.json"
+    if manifest_file.is_file():
+        try:
+            data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+            manifest_corrupt = True
+        raw_pkgs = data.get("packages", []) if isinstance(data, dict) else None
+        if not isinstance(raw_pkgs, list):
+            raw_pkgs = []
+            manifest_corrupt = True
+        for item in raw_pkgs:
+            if not isinstance(item, dict):
+                continue
+            folder_rel = str(item.get("folder") or "").strip()
+            if not folder_rel:
+                continue
+            try:
+                pkg_dir = (src / folder_rel).resolve()
+            except OSError:
+                continue
+            if pkg_dir == src_resolved or not pkg_dir.is_relative_to(src_resolved) or not pkg_dir.is_dir():
+                continue
+            manifest_dirs.add(pkg_dir)
+            infs = [
+                p for p in sorted(pkg_dir.rglob("*.inf"))
+                if p.resolve().is_relative_to(pkg_dir)
+            ]
+            for inf_in_pkg in infs:
+                seen_infs.add(inf_in_pkg.resolve())
+            if not infs:
+                continue
+            orig_inf = str(item.get("original_inf") or "").strip().lower()
+            chosen_inf = next((p for p in infs if p.name.lower() == orig_inf), infs[0])
+            if any(c.inf_path == str(chosen_inf) for c in candidates):
+                continue
+
+            raw_sha = item.get("sha256_manifest")
+            sha_dict = {str(k): str(v) for k, v in raw_sha.items()} if isinstance(raw_sha, dict) else {}
+            sha_ok = _verify_folder_sha256_manifest(pkg_dir, sha_dict, required_inf=chosen_inf)
+            dev_name = str(item.get("device_name") or "").strip()
+            disp = dev_name or str(item.get("original_inf") or chosen_inf.name)
+            candidates.append(
+                ExportedDriverCandidate(
+                    inf_path=str(chosen_inf),
+                    folder_path=str(pkg_dir),
+                    original_inf=str(item.get("original_inf") or chosen_inf.name),
+                    display_name=disp,
+                    class_name=str(item.get("class_name") or ""),
+                    provider=str(item.get("provider") or ""),
+                    version=str(item.get("version") or ""),
+                    driver_date=str(item.get("driver_date") or ""),
+                    sha256_ok=sha_ok,
+                    from_manifest=True,
+                    published_inf=str(item.get("published_inf") or ""),
+                    sha256_manifest=sha_dict,
+                )
+            )
+
+    for inf_p in sorted(src.rglob("*.inf")):
+        try:
+            r_inf = inf_p.resolve()
+        except OSError:
+            continue
+        if not r_inf.is_relative_to(src_resolved) or r_inf in seen_infs:
+            continue
+        if any(r_inf.is_relative_to(md) for md in manifest_dirs):
+            continue
+        seen_infs.add(r_inf)
+        parsed = parse_inf_file(inf_p)
+        disp = parsed.models[0][0] if parsed.models and parsed.models[0][0] else inf_p.name
+        candidates.append(
+            ExportedDriverCandidate(
+                inf_path=str(inf_p),
+                folder_path=str(inf_p.parent),
+                original_inf=inf_p.name,
+                display_name=disp,
+                class_name=parsed.inf_class,
+                provider=parsed.provider,
+                version=parsed.driver_version,
+                driver_date=parsed.driver_date,
+                sha256_ok=False if manifest_corrupt else None,
+                from_manifest=False,
+            )
+        )
+
+    candidates.sort(
+        key=lambda c: (c.class_name.lower(), c.display_name.lower(), c.original_inf.lower())
+    )
+    return candidates
+
+
+def import_driver_packages(
+    candidates: list[ExportedDriverCandidate],
+    system_devices: list[DeviceInfo],
+    *,
+    create_restore_point: bool = True,
+    backup_existing: bool = True,
+    strict_whql: bool = True,
+    audit_db: Optional[AuditDatabase] = None,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[int, int, int, list[str]]:
+    """Prüft und installiert ausgewählte Treiber aus einem Export-/Ordnerpaket WHQL-geschützt."""
+    from treibwerk.core.preflight_verifier import run_preflight_verification
+    from treibwerk.core.safe_installer import install_verified_inf_package
+
+    if not candidates:
+        return 0, 0, 0, ["Keine Treiberpakete zum Importieren ausgewählt."]
+
+    if not is_admin():
+        return 0, 0, len(candidates), ["Administratorrechte erforderlich, um Treiber zu importieren."]
+
+    if create_restore_point:
+        if progress_cb:
+            progress_cb("Erstelle Windows-Systemwiederherstellungspunkt vor Treiber-Import...")
+        create_system_restore_point(
+            f"Treibwerk vor Treiber-Import ({len(candidates)} Paket(e))",
+            audit_db=audit_db,
+        )
+
+    installed = 0
+    blocked = 0
+    failed = 0
+    details: list[str] = []
+
+    for idx, cand in enumerate(candidates, start=1):
+        label = f"{cand.display_name} ({cand.original_inf})"
+        if progress_cb:
+            progress_cb(f"[{idx}/{len(candidates)}] Prüfe & importiere {label}...")
+
+        if cand.sha256_ok is False:
+            blocked += 1
+            details.append(f"BLOCKIERT ({label}): SHA-256-Integritätsprüfung fehlgeschlagen.")
+            continue
+
+        if cand.from_manifest or cand.sha256_manifest:
+            if not _verify_folder_sha256_manifest(
+                Path(cand.folder_path),
+                cand.sha256_manifest,
+                required_inf=Path(cand.inf_path),
+            ):
+                blocked += 1
+                details.append(f"BLOCKIERT ({label}): SHA-256-Integritätsprüfung vor Installation fehlgeschlagen.")
+                continue
+
+        rep = run_preflight_verification(
+            cand.folder_path,
+            system_devices=system_devices,
+            strict_whql=strict_whql,
+            selected_inf=cand.inf_path,
+            block_downgrade=False,
+        )
+        if not (rep.whql_passed and rep.overall_safe_to_install):
+            blocked += 1
+            fails = [c.summary for c in rep.checks if c.blocking and c.status.value == "FAIL"]
+            reason = "; ".join(fails) if fails else (rep.verdict_summary or rep.verdict_title)
+            details.append(f"BLOCKIERT ({label}): {reason}")
+            continue
+
+        res = install_verified_inf_package(
+            rep,
+            system_devices=system_devices,
+            create_restore_point=False,
+            backup_existing=backup_existing,
+            audit_db=audit_db,
+            progress_cb=progress_cb,
+        )
+        if res.success:
+            installed += 1
+            details.append(f"OK ({label}): {res.summary}")
+        else:
+            failed += 1
+            details.append(f"FEHLER ({label}): {res.summary}")
+
+    if audit_db:
+        audit_db.log(
+            "INSTALL",
+            "Treiber-Import abgeschlossen",
+            f"{len(candidates)} Paket(e)",
+            f"Installiert: {installed}, Blockiert: {blocked}, Fehlgeschlagen: {failed}\n"
+            + "\n".join(details[:20]),
+            "SUCCESS" if (installed > 0 and blocked == 0 and failed == 0) else "WARNING",
+        )
+
+    return installed, blocked, failed, details

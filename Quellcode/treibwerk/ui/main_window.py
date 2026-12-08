@@ -13,6 +13,7 @@ from PyQt6.QtGui import QCloseEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -44,8 +45,11 @@ from treibwerk.core.backup_vault import (
     backup_single_driver,
     delete_backup_entry,
     export_network_drivers,
+    export_selected_drivers,
+    import_driver_packages,
     resolve_broken_oem_infs_for_backup,
     rollback_to_backup,
+    scan_importable_driver_folder,
     verify_backup_integrity,
 )
 from treibwerk.core.driver_history import (
@@ -62,11 +66,21 @@ from treibwerk.core.game_components import (
     get_display_resolution_summary,
     install_game_component,
     install_local_inf_package,
+    install_missing_game_components,
     open_windows_display_settings,
     rescan_hardware_devices,
     restart_audio_services,
 )
 from treibwerk.core.health_probe import get_cpu_name_fast, get_motherboard_name_fast, run_system_health_probe
+from treibwerk.core.monitor_color import (
+    MonitorColorInfo,
+    apply_edid_profile_for_monitor,
+    apply_edid_profiles_for_all_monitors,
+    import_color_profile_for_monitor,
+    list_connected_monitors_color_info,
+    open_windows_color_management,
+    reset_monitor_color_profile,
+)
 from treibwerk.core.report_exporter import export_html_report, export_json_report
 from treibwerk.core.safe_cleaner import assess_driverstore_cleanup, execute_safe_cleanup
 from treibwerk.core.safe_installer import (
@@ -105,6 +119,8 @@ from treibwerk.models import (
 from treibwerk.ui.dialogs import (
     AmdDirectCenterDialog,
     AmdInstallModeDialog,
+    ExportDriversDialog,
+    ImportDriversDialog,
     ManualDriverBackupDialog,
     NvidiaInstallModeDialog,
     RollbackConfirmDialog,
@@ -338,8 +354,6 @@ class MainWindow(QMainWindow):
         self.updates_view.request_open_preflight_for_item.connect(self._open_preflight_report)
         self.updates_view.request_ignore_candidate.connect(self._ignore_update_candidate)
         self.updates_view.request_install_game_component.connect(self._start_install_game_component)
-        self.updates_view.request_open_sysinfo.connect(self._open_sysinfo_page)
-        self.updates_view.request_open_cleaner.connect(self.open_cleaner_page)
         self.updates_view.request_system_reboot.connect(self._prompt_system_reboot)
         self.updates_view.request_backup_device.connect(self._on_request_backup_device)
         self.updates_view.navigate_to.connect(self._go_to_page)
@@ -350,6 +364,9 @@ class MainWindow(QMainWindow):
         # 2: Tools & Spielkomponenten
         self.tools_view.request_refresh_components.connect(self._refresh_tools_state)
         self.tools_view.request_install_component.connect(self._start_install_game_component)
+        self.tools_view.request_install_all_missing_components.connect(
+            self._start_install_all_missing_game_components
+        )
         self.tools_view.request_rescan_hardware.connect(self._run_rescan_hardware)
         self.tools_view.request_restart_audio.connect(self._run_restart_audio)
         self.tools_view.request_flush_network.connect(self._run_flush_network)
@@ -358,14 +375,18 @@ class MainWindow(QMainWindow):
         self.tools_view.request_install_local_inf.connect(self._run_install_local_inf)
         self.tools_view.request_export_html.connect(self.export_system_html_report)
         self.tools_view.request_export_json.connect(self.export_system_json_report)
-        self.tools_view.request_unignore_update.connect(self._unignore_update_key)
-        self.tools_view.request_clear_ignored.connect(self._clear_ignored_updates)
+        self.tools_view.request_refresh_monitors.connect(self._refresh_monitor_color_profiles)
+        self.tools_view.request_apply_edid_profile.connect(self._start_apply_edid_profile)
+        self.tools_view.request_apply_all_edid_profiles.connect(self._start_apply_all_edid_profiles)
+        self.tools_view.request_import_color_profile.connect(self._start_import_color_profile)
+        self.tools_view.request_reset_color_profile.connect(self._start_reset_color_profile)
+        self.tools_view.request_open_color_cpl.connect(self._open_windows_color_cpl)
         self.tools_view.navigate_to.connect(self._go_to_page)
 
         # 3: Export & Protokoll
-        self.backup_view.request_export_network.connect(self.start_export_network_drivers)
-        self.backup_view.request_export_html.connect(self.export_system_html_report)
-        self.backup_view.request_export_json.connect(self.export_system_json_report)
+        self.backup_view.request_import_drivers.connect(self._on_request_import_drivers)
+        self.backup_view.request_refresh_export_drivers.connect(self._on_refresh_export_drivers)
+        self.backup_view.request_export_selected_packages.connect(self._on_export_selected_packages_direct)
         self.backup_view.request_filter_audit.connect(self._refresh_audit_log)
         self.backup_view.request_rollback_backup.connect(self._on_request_rollback_backup)
         self.backup_view.request_verify_backup.connect(self._on_request_verify_backup)
@@ -410,10 +431,6 @@ class MainWindow(QMainWindow):
 
     def open_cleaner_page(self) -> None:
         self._go_to_page(1)
-
-    def _open_sysinfo_page(self) -> None:
-        self._go_to_page(2)
-        self.tools_view.open_subpage(5)
 
     def open_settings_dialog(self) -> None:
         dlg = SettingsDialog(self.audit_db, parent=self)
@@ -481,7 +498,7 @@ class MainWindow(QMainWindow):
         return next((ln.strip() for ln in (err or "").splitlines() if ln.strip()), "Unbekannter Fehler")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._transfer_busy or self._cleanup_busy:
+        if self._transfer_busy or self._cleanup_busy or bool(self._component_install_busy):
             reply = QMessageBox.question(
                 self,
                 "Vorgang läuft noch",
@@ -498,7 +515,7 @@ class MainWindow(QMainWindow):
         self._scan_cancelled = True
         self._scan_token += 1
         for w in list(self._workers):
-            for sig_name in ("finished_ok", "failed", "progress", "transfer"):
+            for sig_name in ("finished_ok", "failed", "progress", "transfer", "finished"):
                 try:
                     getattr(w, sig_name).disconnect()
                 except Exception:
@@ -722,16 +739,6 @@ class MainWindow(QMainWindow):
         self.audit_db.log("SYSTEM", "Update ignoriert", cand.device_name or cand.title, f"Schlüssel: {key}", "INFO")
         self._refresh_audit_log()
 
-    def _unignore_update_key(self, key: str) -> None:
-        self.audit_db.unignore_update(key)
-        self._refresh_tools_state()
-        self.lbl_status_msg.setText("Treiber aus Ignorier-Liste entfernt — erscheint beim nächsten Scan wieder.")
-
-    def _clear_ignored_updates(self) -> None:
-        self.audit_db.clear_ignored_updates()
-        self._refresh_tools_state()
-        self.lbl_status_msg.setText("Alle ignorierten Treiber wiederhergestellt.")
-
     def _start_install_game_component(self, comp: GameComponentInfo) -> None:
         if self._component_install_busy:
             QMessageBox.information(
@@ -741,9 +748,11 @@ class MainWindow(QMainWindow):
             )
             return
         self._component_install_busy.add(comp.component_id)
+        self.tools_view.set_components_busy(True, f"Installiere '{comp.name}'...")
 
         def _done(res) -> None:
             self._component_install_busy.discard(comp.component_id)
+            self.tools_view.set_components_busy(False)
             ok, msg = res
             self._refresh_tools_state()
             self._refresh_audit_log()
@@ -751,6 +760,7 @@ class MainWindow(QMainWindow):
 
         def _err(err: str) -> None:
             self._component_install_busy.discard(comp.component_id)
+            self.tools_view.set_components_busy(False, "Installation fehlgeschlagen.")
             QMessageBox.critical(self, "Fehler", self._first_error_line(err))
 
         self._run_bg(
@@ -758,7 +768,77 @@ class MainWindow(QMainWindow):
             _done,
             comp,
             audit_db=self.audit_db,
+            on_progress=lambda msg: self.tools_view.set_components_busy(True, msg),
             status_start=f"Installiere '{comp.name}'...",
+            on_err=_err,
+        )
+
+    def _start_install_all_missing_game_components(self) -> None:
+        if self._component_install_busy:
+            QMessageBox.information(
+                self,
+                "Installation läuft bereits",
+                "Eine Spielkomponenten-Installation wird bereits ausgeführt. Bitte kurz warten.",
+            )
+            return
+
+        missing = [
+            c
+            for c in getattr(self.tools_view, "_components", [])
+            if not c.installed and (c.winget_id or c.download_url)
+        ]
+        if not missing:
+            QMessageBox.information(
+                self,
+                "Laufzeiten vollständig",
+                "Alle installierbaren Spiel- und System-Laufzeiten sind bereits vorhanden.",
+            )
+            return
+
+        preview = "\n".join(f"• {c.name}" for c in missing[:10])
+        if len(missing) > 10:
+            preview += f"\n… und {len(missing) - 10} weitere"
+        reply = QMessageBox.question(
+            self,
+            "Alle fehlenden Runtimes installieren",
+            f"Sollen {len(missing)} fehlende Spiel- & System-Laufzeiten nacheinander über offizielle Quellen installiert werden?\n\n{preview}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        batch_key = "__all_missing__"
+        self._component_install_busy.add(batch_key)
+        self.tools_view.set_components_busy(True, f"Installiere {len(missing)} fehlende Laufzeiten...")
+
+        def _done(res) -> None:
+            self._component_install_busy.discard(batch_key)
+            self.tools_view.set_components_busy(False)
+            ok_cnt, fail_cnt, details = res
+            self._refresh_tools_state()
+            self._refresh_audit_log()
+            summary = f"{ok_cnt} Runtime(s) installiert/aktualisiert, {fail_cnt} fehlgeschlagen."
+            detail_txt = "\n".join(details[:12])
+            if len(details) > 12:
+                detail_txt += f"\n… ({len(details) - 12} weitere)"
+            msg = f"{summary}\n\n{detail_txt}" if detail_txt else summary
+            (QMessageBox.information if fail_cnt == 0 else QMessageBox.warning)(
+                self, "Runtimes Sammelinstallation", msg
+            )
+
+        def _err(err: str) -> None:
+            self._component_install_busy.discard(batch_key)
+            self.tools_view.set_components_busy(False, "Sammelinstallation fehlgeschlagen.")
+            QMessageBox.critical(self, "Fehler", self._first_error_line(err))
+
+        self._run_bg(
+            install_missing_game_components,
+            _done,
+            missing,
+            audit_db=self.audit_db,
+            on_progress=lambda msg: self.tools_view.set_components_busy(True, msg),
+            status_start=f"Installiere {len(missing)} fehlende Laufzeiten...",
             on_err=_err,
         )
 
@@ -833,6 +913,154 @@ class MainWindow(QMainWindow):
             status_start=f"Installiere '{Path(inf_path).name}'...",
         )
 
+    def _refresh_monitor_color_profiles(self) -> None:
+        if self._closing:
+            return
+        self.tools_view.set_monitors_busy(True, "Lese angeschlossene Monitore, EDID-Farbdaten & ICC-Profile aus...")
+
+        def _done(res) -> None:
+            self.tools_view.set_monitors_busy(False)
+            if isinstance(res, list):
+                self.tools_view.set_monitors_color_info(res)
+
+        def _err(msg: str) -> None:
+            self.tools_view.set_monitors_busy(False, f"Monitor-Auslesen fehlgeschlagen: {msg}")
+
+        self._run_bg(
+            list_connected_monitors_color_info,
+            _done,
+            pass_progress=False,
+            status_start="Lese Monitor-Farbprofile...",
+            on_err=_err,
+        )
+
+    def _start_apply_edid_profile(self, monitor: MonitorColorInfo) -> None:
+        self.tools_view.set_monitors_busy(True, f"Erstelle & aktiviere EDID-Farbprofil für '{monitor.friendly_name}'...")
+
+        def _done(res) -> None:
+            ok, msg = res
+            self.tools_view.set_monitors_busy(False)
+            self.audit_db.log(
+                "COLOR_PROFILE",
+                "APPLY_EDID_ICC",
+                monitor.monitor_device_name,
+                msg,
+                "INFO" if ok else "WARN",
+            )
+            self._refresh_audit_log()
+            self._refresh_monitor_color_profiles()
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Monitor-Farbprofil", msg)
+
+        def _err(msg: str) -> None:
+            self.tools_view.set_monitors_busy(False)
+            QMessageBox.warning(self, "Monitor-Farbprofil", msg)
+
+        self._run_bg(
+            apply_edid_profile_for_monitor,
+            _done,
+            monitor,
+            pass_progress=False,
+            status_start=f"Erstelle EDID-ICC für {monitor.friendly_name}...",
+            on_err=_err,
+        )
+
+    def _start_apply_all_edid_profiles(self) -> None:
+        self.tools_view.set_monitors_busy(True, "Erstelle & aktiviere EDID-Farbprofile für alle Monitore...")
+
+        def _done(res) -> None:
+            ok_cnt, fail_cnt, msgs = res
+            self.tools_view.set_monitors_busy(False)
+            summary = f"{ok_cnt} Monitor-Farbprofil(e) aktiviert" + (f", {fail_cnt} fehlgeschlagen" if fail_cnt else "")
+            self.audit_db.log(
+                "COLOR_PROFILE",
+                "APPLY_ALL_EDID_ICC",
+                "ALLE_MONITORE",
+                " | ".join(msgs),
+                "INFO" if fail_cnt == 0 else "WARN",
+            )
+            self._refresh_audit_log()
+            self._refresh_monitor_color_profiles()
+            detail = "\n".join(f"• {m}" for m in msgs) if msgs else summary
+            QMessageBox.information(self, "Monitor-Farbprofile", f"{summary}\n\n{detail}")
+
+        def _err(msg: str) -> None:
+            self.tools_view.set_monitors_busy(False)
+            QMessageBox.warning(self, "Monitor-Farbprofile", msg)
+
+        self._run_bg(
+            apply_edid_profiles_for_all_monitors,
+            _done,
+            pass_progress=False,
+            status_start="Erstelle EDID-Farbprofile für alle Monitore...",
+            on_err=_err,
+        )
+
+    def _start_import_color_profile(self, monitor: MonitorColorInfo, icm_path: str) -> None:
+        self.tools_view.set_monitors_busy(True, f"Prüfe & aktiviere '{Path(icm_path).name}' für '{monitor.friendly_name}'...")
+
+        def _done(res) -> None:
+            ok, msg = res
+            self.tools_view.set_monitors_busy(False)
+            self.audit_db.log(
+                "COLOR_PROFILE",
+                "IMPORT_ICC",
+                monitor.monitor_device_name,
+                f"{Path(icm_path).name}: {msg}",
+                "INFO" if ok else "WARN",
+            )
+            self._refresh_audit_log()
+            self._refresh_monitor_color_profiles()
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Farbprofil importieren", msg)
+
+        def _err(msg: str) -> None:
+            self.tools_view.set_monitors_busy(False)
+            QMessageBox.warning(self, "Farbprofil importieren", msg)
+
+        self._run_bg(
+            import_color_profile_for_monitor,
+            _done,
+            monitor,
+            icm_path,
+            pass_progress=False,
+            status_start=f"Importiere {Path(icm_path).name}...",
+            on_err=_err,
+        )
+
+    def _start_reset_color_profile(self, monitor: MonitorColorInfo) -> None:
+        self.tools_view.set_monitors_busy(True, f"Stelle Standardprofil für '{monitor.friendly_name}' wieder her...")
+
+        def _done(res) -> None:
+            ok, msg = res
+            self.tools_view.set_monitors_busy(False)
+            self.audit_db.log(
+                "COLOR_PROFILE",
+                "RESET_ICC",
+                monitor.monitor_device_name,
+                msg,
+                "INFO" if ok else "WARN",
+            )
+            self._refresh_audit_log()
+            self._refresh_monitor_color_profiles()
+            (QMessageBox.information if ok else QMessageBox.warning)(self, "Standardprofil", msg)
+
+        def _err(msg: str) -> None:
+            self.tools_view.set_monitors_busy(False)
+            QMessageBox.warning(self, "Standardprofil", msg)
+
+        self._run_bg(
+            reset_monitor_color_profile,
+            _done,
+            monitor,
+            pass_progress=False,
+            status_start=f"Setze Farbprofil für {monitor.friendly_name} zurück...",
+            on_err=_err,
+        )
+
+    def _open_windows_color_cpl(self) -> None:
+        ok, msg = open_windows_color_management()
+        if not ok:
+            QMessageBox.warning(self, "Windows-Farbverwaltung", msg)
+
     def _apply_scan_lists_to_views(self) -> None:
         outdated_ids = {u.device_instance_id.upper() for u in self.updates if u.device_instance_id}
         uptodate_devs = []
@@ -865,7 +1093,7 @@ class MainWindow(QMainWindow):
     # 1. VEREINTER DEEP-SCAN: HARDWARE + NVIDIA/AMD DIREKT + ALLE GERÄTE (WHQL-KATALOG + WUA)
     # ======================================================================
     def start_full_system_scan(self, include_other_wua: bool = True) -> None:
-        if self._transfer_busy:
+        if self._transfer_busy or self._scan_busy:
             return
         self._scan_cancelled = False
         self._scan_busy = True
@@ -1003,6 +1231,7 @@ class MainWindow(QMainWindow):
             self._apply_scan_lists_to_views()
             self.cleaner_view.set_assessments(assessments)
             self.backup_view.update_system_state(inv, health, assessments)
+            self.backup_view.set_exportable_drivers(inv)
             self._refresh_tools_state()
 
             self.audit_db.log(
@@ -1343,7 +1572,7 @@ class MainWindow(QMainWindow):
                 reasons = list(self.health.reboot_reasons) if self.health else []
                 if "Aktualisierte Treiber erfordern einen Neustart" not in reasons:
                     reasons.append("Aktualisierte Treiber erfordern einen Neustart")
-                self.updates_view.set_reboot_status(True, self._session_reboot_devices, reasons)
+                self.updates_view.set_reboot_status(True, self._session_reboot_devices, reasons, force_show=True)
 
         if not session.post_install_healthy and session.pre_install_backups:
             reply = QMessageBox.warning(
@@ -1464,11 +1693,15 @@ class MainWindow(QMainWindow):
             self.inventory = inv
             self.assessments = assessments
             self.cleaner_view.set_assessments(assessments)
-            self._apply_scan_lists_to_views()
+            if not self._scan_busy and getattr(self.updates_view, "_has_scanned", False):
+                self._apply_scan_lists_to_views()
+                self.updates_view.set_queued_downloads(self.queued_downloads)
+            self.backup_view.set_exportable_drivers(inv)
             self._refresh_tools_state()
             self._update_cockpit_and_nav_badges()
             if self.health is not None:
-                self.updates_view.update_system_summary(inv, self.health, assessments)
+                if not self._scan_busy:
+                    self.updates_view.update_system_summary(inv, self.health, assessments)
                 self.backup_view.update_system_state(inv, self.health, assessments)
             self.lbl_status_msg.setText(
                 f"DriverStore aktualisiert: {len(inv.oem_packages)} OEM-Paket(e) vorhanden."
@@ -1611,72 +1844,6 @@ class MainWindow(QMainWindow):
         self._refresh_audit_log()
         QMessageBox.information(self, "JSON-Bericht gespeichert", f"JSON-Bericht gespeichert:\n{path}")
 
-    def open_amd_direct_installer(self) -> None:
-        if self._transfer_busy:
-            QMessageBox.information(
-                self,
-                "Transfer aktiv",
-                "Bitte warten Sie, bis der laufende Download oder die Installation abgeschlossen ist.",
-            )
-            return
-
-        cpu_name = get_cpu_name_fast()
-        mb_name = get_motherboard_name_fast()
-        installed = _get_installed_amd_software_versions()
-        gpu_desc = ""
-        if self.inventory is not None:
-            amd_gpus = [
-                d for d in self.inventory.connected_devices
-                if d.class_name.lower() == "display"
-                and any("VEN_1002" in h.upper() for h in (d.hardware_ids + [d.instance_id]))
-            ]
-            if amd_gpus:
-                gpu_desc = amd_gpus[0].description
-
-        rec_profile = str(detect_amd_adrenalin_profile(gpu_desc, cpu_name=cpu_name).get("id") or "autodetect")
-        dlg = AmdDirectCenterDialog(
-            cpu_name=cpu_name,
-            gpu_summary=gpu_desc,
-            installed_adrenalin=installed.get("gpu", ""),
-            installed_chipset=installed.get("chipset", ""),
-            recommended_profile=rec_profile,
-            parent=self,
-        )
-        if not dlg.exec():
-            return
-
-        profile_key = dlg.selected_profile
-        create_rp = dlg.chk_restore_point.isChecked()
-        backup_existing = dlg.chk_backup_driver.isChecked()
-
-        self.nav_list.setCurrentRow(0)
-        self.updates_view.set_busy(True, "Ermittle offizielles AMD-WHQL-Paket...")
-
-        def _done(cand: UpdateCandidate) -> None:
-            self.updates_view.set_busy(False)
-            self.start_batch_download_and_verify(
-                [cand],
-                auto_install_after=True,
-                create_rp=create_rp,
-                backup_existing=backup_existing,
-            )
-
-        def _err(err: str) -> None:
-            self.updates_view.set_busy(False, "AMD-Paketabfrage fehlgeschlagen.", mode="scan")
-            QMessageBox.critical(self, "AMD Adrenalin Abruf fehlgeschlagen", self._first_error_line(err))
-
-        self._run_bg(
-            resolve_amd_direct_package,
-            _done,
-            profile_key,
-            inventory=self.inventory,
-            motherboard_name=mb_name,
-            cpu_name=cpu_name,
-            pass_progress=True,
-            status_start="Ermittle offizielles AMD-WHQL-Paket...",
-            on_err=_err,
-        )
-
     # ======================================================================
     # 5. JEDERZEIT-ROLLBACK & SICHERUNGS-TRESOR
     # ======================================================================
@@ -1734,7 +1901,7 @@ class MainWindow(QMainWindow):
                 reasons = list(self.health.reboot_reasons) if self.health else []
                 if "Treiber-Rollback erfordert einen Neustart" not in reasons:
                     reasons.append("Treiber-Rollback erfordert einen Neustart")
-                self.updates_view.set_reboot_status(True, self._session_reboot_devices, reasons)
+                self.updates_view.set_reboot_status(True, self._session_reboot_devices, reasons, force_show=True)
             if rb.success:
                 self._refresh_driverstore_after_cleanup()
                 extra = ""
@@ -1820,6 +1987,7 @@ class MainWindow(QMainWindow):
             self._scan_busy = False
             self.backup_view.set_busy(False)
             self.inventory = inv
+            self.backup_view.set_exportable_drivers(inv)
             self._open_manual_backup_dialog(inv)
 
         def _inv_err(err: str) -> None:
@@ -1833,6 +2001,184 @@ class MainWindow(QMainWindow):
             pass_progress=True,
             status_start="Lese installierte Gerätetreiber...",
             on_err=_inv_err,
+        )
+
+    def _on_refresh_export_drivers(self) -> None:
+        if self._transfer_busy or self._scan_busy:
+            return
+        self._scan_busy = True
+        self.backup_view.set_busy(True, "Lese installierte Treiberpakete ein...")
+
+        def _inv_done(inv: SystemInventory) -> None:
+            self._scan_busy = False
+            self.backup_view.set_busy(False)
+            self.inventory = inv
+            self.backup_view.set_exportable_drivers(inv)
+
+        def _inv_err(err: str) -> None:
+            self._scan_busy = False
+            self.backup_view.set_busy(False, "Treiberscan fehlgeschlagen.")
+            QMessageBox.critical(self, "Scan-Fehler", self._first_error_line(err))
+
+        self._run_bg(
+            scan_system_inventory,
+            _inv_done,
+            pass_progress=True,
+            status_start="Lese installierte Treiberpakete...",
+            on_err=_inv_err,
+        )
+
+    def _on_export_selected_packages_direct(self, packages: list, target_dir_str: str) -> None:
+        if self._transfer_busy or self._scan_busy or not packages or not target_dir_str:
+            return
+        self._start_export_selected_packages(list(packages), Path(target_dir_str), self.inventory)
+
+    def _start_export_selected_packages(
+        self,
+        packages: list,
+        target_dir: Path,
+        inv: Optional[SystemInventory],
+    ) -> None:
+        dev_names_by_inf = {
+            (d.driver_name or "").strip().lower(): d.description
+            for d in (inv.connected_devices if inv is not None else [])
+            if (d.driver_name or "").strip().lower().startswith("oem") and d.description
+        }
+        self._transfer_busy = True
+        self.backup_view.set_busy(True, f"Exportiere {len(packages)} Treiberpaket(e)...")
+
+        def _done(res) -> None:
+            self._transfer_busy = False
+            self.backup_view.set_busy(False)
+            cnt, dest, msgs = res
+            self._refresh_audit_log()
+            detail = "\n".join(msgs[:12])
+            if len(msgs) > 12:
+                detail += f"\n… ({len(msgs) - 12} weitere)"
+            if cnt > 0:
+                QMessageBox.information(
+                    self,
+                    "Treiber-Export abgeschlossen",
+                    f"{cnt} Treiberpaket(e) inklusive SHA-256-Manifest exportiert nach:\n{dest}\n\n{detail}",
+                )
+            else:
+                QMessageBox.warning(
+                    self,
+                    "Treiber-Export fehlgeschlagen",
+                    f"Es konnte kein Treiberpaket exportiert werden.\n\n{detail}",
+                )
+
+        def _err(err: str) -> None:
+            self._transfer_busy = False
+            self.backup_view.set_busy(False, "Treiber-Export fehlgeschlagen.")
+            QMessageBox.critical(self, "Export-Fehler", self._first_error_line(err))
+
+        self._run_bg(
+            export_selected_drivers,
+            _done,
+            packages,
+            target_dir,
+            device_names_by_inf=dev_names_by_inf,
+            audit_db=self.audit_db,
+            pass_progress=True,
+            on_progress=lambda msg: self.backup_view.set_busy(True, msg),
+            status_start=f"Exportiere {len(packages)} Treiberpaket(e)...",
+            on_err=_err,
+        )
+
+    def _on_request_import_drivers(self) -> None:
+        if self._transfer_busy or self._scan_busy:
+            QMessageBox.information(
+                self,
+                "Vorgang aktiv",
+                "Bitte warten Sie, bis der laufende Scan oder Transfer abgeschlossen ist.",
+            )
+            return
+
+        picked = QFileDialog.getExistingDirectory(
+            self,
+            "Export- oder Treiberordner zum Importieren wählen",
+            str(Path.home() / "Documents"),
+        )
+        if not picked:
+            return
+
+        src_dir = Path(picked)
+        self._scan_busy = True
+        self.backup_view.set_busy(True, "Prüfe Exportordner & SHA-256...")
+
+        def _scan_done(candidates: list) -> None:
+            self._scan_busy = False
+            self.backup_view.set_busy(False)
+            if not candidates:
+                QMessageBox.information(
+                    self,
+                    "Keine Treiber gefunden",
+                    f"Im gewählten Ordner wurden keine importierbaren .inf-Treiberpakete gefunden:\n{src_dir}",
+                )
+                return
+
+            dlg = ImportDriversDialog(src_dir, candidates, parent=self)
+            if not dlg.exec() or not dlg.selected_candidates:
+                return
+
+            selected = dlg.selected_candidates
+            devs = self.inventory.connected_devices if self.inventory is not None else []
+            settings = load_app_settings(self.audit_db)
+            create_rp = bool(settings.get("create_restore_point", True))
+            backup_existing = bool(settings.get("auto_backup_before_install", True))
+
+            self._transfer_busy = True
+            self.backup_view.set_busy(True, f"Importiere {len(selected)} Treiberpaket(e) mit WHQL-Prüfung...")
+
+            def _done(res) -> None:
+                self._transfer_busy = False
+                self.backup_view.set_busy(False)
+                installed, blocked, failed, details = res
+                self._refresh_vault_and_audit()
+                if installed > 0:
+                    self._refresh_driverstore_after_cleanup()
+                summary = f"Importiert: {installed} · Blockiert: {blocked} · Fehlgeschlagen: {failed}"
+                detail_txt = "\n".join(details[:12])
+                if len(details) > 12:
+                    detail_txt += f"\n… ({len(details) - 12} weitere)"
+                msg = f"{summary}\n\n{detail_txt}" if detail_txt else summary
+                (QMessageBox.information if (installed > 0 and blocked == 0 and failed == 0) else QMessageBox.warning)(
+                    self, "Treiber-Import", msg
+                )
+
+            def _err(err: str) -> None:
+                self._transfer_busy = False
+                self.backup_view.set_busy(False, "Treiber-Import fehlgeschlagen.")
+                QMessageBox.critical(self, "Import-Fehler", self._first_error_line(err))
+
+            self._run_bg(
+                import_driver_packages,
+                _done,
+                selected,
+                devs,
+                create_restore_point=create_rp,
+                backup_existing=backup_existing,
+                strict_whql=True,
+                audit_db=self.audit_db,
+                pass_progress=True,
+                on_progress=lambda msg: self.backup_view.set_busy(True, msg),
+                status_start=f"Importiere {len(selected)} Treiberpaket(e)...",
+                on_err=_err,
+            )
+
+        def _scan_err(err: str) -> None:
+            self._scan_busy = False
+            self.backup_view.set_busy(False, "Ordnerprüfung fehlgeschlagen.")
+            QMessageBox.critical(self, "Import-Fehler", self._first_error_line(err))
+
+        self._run_bg(
+            scan_importable_driver_folder,
+            _scan_done,
+            src_dir,
+            pass_progress=False,
+            status_start="Prüfe Exportordner & SHA-256...",
+            on_err=_scan_err,
         )
 
     def _open_manual_backup_dialog(self, inv: SystemInventory) -> None:

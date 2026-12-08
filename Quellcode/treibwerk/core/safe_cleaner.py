@@ -215,6 +215,7 @@ def assess_driverstore_cleanup(inventory: SystemInventory) -> list[CleanupAssess
         packages_by_family.setdefault(fam_key, []).append(pkg)
 
     boot_svcs = inventory.boot_system_services
+    connected_scan_valid = bool(getattr(inventory, "connected_scan_ok", True)) and bool(inventory.connected_devices)
     assessments: list[CleanupAssessment] = []
 
     for pkg in inventory.oem_packages:
@@ -230,6 +231,24 @@ def assess_driverstore_cleanup(inventory: SystemInventory) -> list[CleanupAssess
                     hard_locked=True,
                     reason_title="Ausgeschlossen — Windows-Systemtreiber (Inbox)",
                     reason_details="Integrierte Windows-Systemtreiber werden nicht entfernt.",
+                )
+            )
+            continue
+
+        # 1b. Fail-Closed: Wenn der Scan aktiver Geräte fehlgeschlagen/leer ist, alle OEM-Pakete sperren
+        if not connected_scan_valid:
+            assessments.append(
+                CleanupAssessment(
+                    package=pkg,
+                    safety_state=CleanupSafetyState.LOCKED_CRITICAL_ONLY,
+                    eligible_for_cleanup=False,
+                    hard_locked=True,
+                    reason_title="Geschützt — Gerätescan unvollständig (Fail-Closed)",
+                    reason_details=(
+                        "Die Liste aktiver Geräte konnte nicht vollständig ermittelt werden — "
+                        "zur Sicherheit werden keine OEM-Treiber zur Bereinigung freigegeben."
+                    ),
+                    reclaimable_bytes=0,
                 )
             )
             continue
@@ -322,6 +341,43 @@ def assess_driverstore_cleanup(inventory: SystemInventory) -> list[CleanupAssess
             )
             continue
 
+        # 4b. Onboard-System/Netzwerk auf getrennten/deaktivierten Geräten VOR Superseded-Heuristik schützen
+        if used_disc:
+            disc_devs = disconnected_devices_by_inf.get(pub_l, [])
+            onboard_disc = any(
+                (d.instance_id or "").upper().startswith(
+                    ("PCI\\", "ACPI\\", "UEFI\\", "SCSI\\", "STORAGE\\", "NVME\\", "ROOT\\", "TPM\\")
+                )
+                and (
+                    (d.class_name or "").strip().lower() in _ONBOARD_DISCONNECTED_PROTECTED_NAMES
+                    or (d.class_name or "").strip().lower() in CLEANUP_PROTECTED_ACTIVE_CLASS_NAMES
+                    or (d.class_guid or "").strip().lower() in CLEANUP_PROTECTED_ACTIVE_CLASS_GUIDS
+                    or (pkg.class_name or "").strip().lower() in _ONBOARD_DISCONNECTED_PROTECTED_NAMES
+                    or (pkg.class_name or "").strip().lower() in CLEANUP_PROTECTED_ACTIVE_CLASS_NAMES
+                    or (pkg.class_guid or "").strip().lower() in CLEANUP_PROTECTED_ACTIVE_CLASS_GUIDS
+                )
+                for d in disc_devs
+            )
+            if onboard_disc:
+                prot_cat = get_protected_active_category(pkg, disc_devs, matched_boot_svcs) or "Onboard-System/Netzwerk"
+                assessments.append(
+                    CleanupAssessment(
+                        package=pkg,
+                        safety_state=CleanupSafetyState.LOCKED_CRITICAL_ONLY,
+                        eligible_for_cleanup=False,
+                        hard_locked=True,
+                        reason_title=f"Geschützt — {prot_cat} (Getrennt)",
+                        reason_details=(
+                            "Onboard-Adapter/Systemkomponente aktuell getrennt oder deaktiviert — "
+                            f"wird zum Schutz vor Verlust der Systemfunktion nicht entfernt ({', '.join(used_disc[:3])})."
+                        ),
+                        used_by_disconnected=used_disc,
+                        used_by_boot_services=matched_boot_svcs,
+                        reclaimable_bytes=0,
+                    )
+                )
+                continue
+
         # Prüfen ob nachweislich veraltet (Superseded durch aktiv laufende, neuere Version)
         superseded_proof: Optional[str] = None
         for active_inf, dev_desc in outranked_by_device.get(pub_l, []):
@@ -365,38 +421,6 @@ def assess_driverstore_cleanup(inventory: SystemInventory) -> list[CleanupAssess
             continue
 
         if used_disc:
-            disc_devs = disconnected_devices_by_inf.get(pub_l, [])
-            onboard_disc = any(
-                (d.instance_id or "").upper().startswith(("PCI\\", "ACPI\\"))
-                and (
-                    (d.class_name or "").strip().lower() in _ONBOARD_DISCONNECTED_PROTECTED_NAMES
-                    or (d.class_name or "").strip().lower() in CLEANUP_PROTECTED_ACTIVE_CLASS_NAMES
-                    or (d.class_guid or "").strip().lower() in CLEANUP_PROTECTED_ACTIVE_CLASS_GUIDS
-                    or (pkg.class_name or "").strip().lower() in _ONBOARD_DISCONNECTED_PROTECTED_NAMES
-                    or (pkg.class_name or "").strip().lower() in CLEANUP_PROTECTED_ACTIVE_CLASS_NAMES
-                    or (pkg.class_guid or "").strip().lower() in CLEANUP_PROTECTED_ACTIVE_CLASS_GUIDS
-                )
-                for d in disc_devs
-            )
-            if onboard_disc:
-                prot_cat = get_protected_active_category(pkg, disc_devs, matched_boot_svcs) or "Onboard-System/Netzwerk"
-                assessments.append(
-                    CleanupAssessment(
-                        package=pkg,
-                        safety_state=CleanupSafetyState.LOCKED_CRITICAL_ONLY,
-                        eligible_for_cleanup=False,
-                        hard_locked=True,
-                        reason_title=f"Geschützt — {prot_cat} (Getrennt)",
-                        reason_details=(
-                            "Onboard-Adapter/Systemkomponente aktuell getrennt oder deaktiviert — "
-                            f"wird zum Schutz vor Verlust der Systemfunktion nicht entfernt ({', '.join(used_disc[:3])})."
-                        ),
-                        used_by_disconnected=used_disc,
-                        used_by_boot_services=matched_boot_svcs,
-                        reclaimable_bytes=0,
-                    )
-                )
-                continue
             assessments.append(
                 CleanupAssessment(
                     package=pkg,
@@ -475,13 +499,22 @@ def execute_safe_cleanup(
         return result
 
     approved: list[CleanupAssessment] = []
+    seen_pubs: set[str] = set()
     for a in selected_assessments:
         pub = a.package.published_name
+        pub_l = (pub or "").strip().lower()
         if not re.fullmatch(r"oem\d+\.inf", pub or "", re.IGNORECASE):
             result.skipped_or_blocked.append(f"{pub}: Ausgeschlossen — Kein gültiges OEM-Paket (Inbox-Schutz).")
             continue
+        if pub_l in seen_pubs:
+            continue
+        seen_pubs.add(pub_l)
         excluded_cat = get_excluded_device_category(a.package)
         prot_cat = get_protected_active_category(a.package, None, a.used_by_boot_services)
+        is_always_sec = (
+            (a.package.class_guid or "").strip().lower() in _ALWAYS_PROTECTED_SECURITY_GUIDS
+            or (a.package.class_name or "").strip().lower() in _ALWAYS_PROTECTED_SECURITY_NAMES
+        )
         is_blocked_state = a.safety_state in (
             CleanupSafetyState.EXCLUDED_PERIPHERAL,
             CleanupSafetyState.LOCKED_INBOX,
@@ -495,6 +528,7 @@ def execute_safe_cleanup(
             or not a.eligible_for_cleanup
             or a.hard_locked
             or excluded_cat is not None
+            or is_always_sec
             or bool(a.used_by_boot_services)
             or (bool(a.used_by_connected) and prot_cat is not None)
         ):

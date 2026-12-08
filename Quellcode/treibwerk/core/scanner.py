@@ -42,6 +42,8 @@ class SystemInventory:
     oem_packages: list[DriverPackage] = field(default_factory=list)
     boot_system_services: dict[str, str] = field(default_factory=dict)  # lowercase_sys_filename -> ServiceName (Start=0/1)
     scanned_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    connected_scan_ok: bool = True
+    disconnected_scan_ok: bool = True
 
     @property
     def oem_by_published_name(self) -> dict[str, DriverPackage]:
@@ -227,7 +229,13 @@ def scan_boot_and_system_services() -> dict[str, str]:
                         try:
                             raw_img, _ = winreg.QueryValueEx(svc_key, "ImagePath")
                             if isinstance(raw_img, str):
-                                img_path = raw_img.strip('\x00 "')
+                                s_img = raw_img.strip("\x00 ")
+                                if s_img.startswith('"'):
+                                    end_q = s_img.find('"', 1)
+                                    img_path = s_img[1:end_q] if end_q > 1 else s_img.strip('"')
+                                else:
+                                    m_sys = re.match(r"^(.*?\.(?:sys|exe|dll))(?:\s|$)", s_img, re.IGNORECASE)
+                                    img_path = m_sys.group(1) if m_sys else s_img.split()[0] if s_img else ""
                         except OSError:
                             img_path = ""
                         if not img_path:
@@ -370,8 +378,17 @@ def _parse_devices_from_xml(
                 status=m_stat,
             )
             matching.append(entry)
-            if "installed" in m_stat.lower() or (drv_name and m_drv.lower() == drv_name.lower()):
-                if installed_match is None or "installed" in m_stat.lower():
+            m_stat_low = m_stat.lower()
+            if "extension" not in m_stat_low and (
+                "installed" in m_stat_low or (drv_name and m_drv.lower() == drv_name.lower())
+            ):
+                exact_name_hit = bool(drv_name and m_drv.lower() == drv_name.lower())
+                prev_exact = bool(
+                    installed_match is not None and drv_name and installed_match.driver_name.lower() == drv_name.lower()
+                )
+                if installed_match is None or (exact_name_hit and not prev_exact) or (
+                    "installed" in m_stat_low and not prev_exact
+                ):
                     installed_match = entry
 
         # Metadaten aus OEM-Map oder MatchingDriver ergänzen
@@ -502,8 +519,8 @@ def scan_system_inventory(progress_cb: Optional[Callable[[str], None]] = None) -
         inv.oem_packages = f_oem.result()
         inv.boot_system_services = f_boot.result()
         problem_map = f_prob.result()
-        _, conn_root, _ = f_conn.result()
-        _, disc_root, _ = f_disc.result()
+        conn_rc, conn_root, _ = f_conn.result()
+        disc_rc, disc_root, _ = f_disc.result()
 
     oem_map = inv.oem_by_published_name
     inv.connected_devices = _parse_devices_from_xml(
@@ -512,6 +529,8 @@ def scan_system_inventory(progress_cb: Optional[Callable[[str], None]] = None) -
     inv.disconnected_devices = _parse_devices_from_xml(
         disc_root, is_connected=False, oem_map=oem_map, problem_map=problem_map
     )
+    inv.connected_scan_ok = conn_rc == 0 and conn_root is not None and len(inv.connected_devices) > 0
+    inv.disconnected_scan_ok = disc_rc == 0 and disc_root is not None
 
     # Sortierung: zuerst OEM-Treiber & wichtige Klassen, dann alphabetisch
     inv.connected_devices.sort(
@@ -565,11 +584,14 @@ def query_device_active_driver(instance_id: str) -> Optional[dict[str, object]]:
                 seen_oems.add(low)
                 matching_oem_infs.append(low)
 
-        is_installed = ("installed" in m_stat) or (drv_name and m_drv.lower() == drv_name.lower())
-        if is_installed and (not drv_ver or "installed" in m_stat):
+        is_exact = bool(drv_name and m_drv.lower() == drv_name.lower())
+        is_installed = "extension" not in m_stat and (("installed" in m_stat) or is_exact)
+        if is_installed and (not drv_ver or is_exact or "installed" in m_stat):
             orig_name = m_orig
             drv_ver = m_ver
             drv_date = m_date
+            if is_exact:
+                break
 
     return {
         "instance_id": (dev_el.attrib.get("InstanceId") or inst_clean).strip(),

@@ -454,6 +454,7 @@ class SettingsDialog(QDialog):
         worker.progress.connect(self.lbl_update_status.setText)
         worker.finished_ok.connect(self._on_app_update_checked)
         worker.failed.connect(self._on_app_update_check_failed)
+        worker.finished.connect(worker.deleteLater)
         worker.start()
 
     def _on_app_update_checked(self, info: AppReleaseInfo) -> None:
@@ -563,6 +564,7 @@ class SettingsDialog(QDialog):
                     self._runtime_mode,
                     pid_to_wait=os.getpid(),
                     relaunch=True,
+                    expected_sha256=dl.actual_sha256,
                 )
                 self.restart_for_update = True
                 self.accept()
@@ -617,6 +619,7 @@ class SettingsDialog(QDialog):
             w.finished.connect(
                 lambda wk=w: _ORPHAN_UPDATE_WORKERS.remove(wk) if wk in _ORPHAN_UPDATE_WORKERS else None
             )
+            w.finished.connect(w.deleteLater)
         self._update_worker = None
 
     def reject(self) -> None:
@@ -752,6 +755,7 @@ class SettingsDialog(QDialog):
 
     def _reset_to_recommended(self) -> None:
         self._apply_to_controls(dict(DEFAULT_SETTINGS))
+        self._refresh_cache_stats()
 
     def _on_accept(self) -> None:
         cfg = self.collect_settings()
@@ -788,4 +792,5 @@ class SettingsDialog(QDialog):
             for k in self._pending_unignore_keys:
                 self.audit_db.unignore_update(k)
         save_app_settings(self.audit_db, self._settings)
+        self._stop_update_worker()
         self.accept()

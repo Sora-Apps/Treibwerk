@@ -303,8 +303,15 @@ def get_cpu_name_fast() -> str:
         return ""
 
 
-def _index_folder_files_lower(folder: str, *, prefer_x64: bool = True) -> dict[str, Path]:
-    """Indexiert alle Dateien eines DriverStore-Ordners schnell per os.scandir (bevorzugt amd64/x64 auf 64-Bit)."""
+def _index_folder_files_lower(folder: str, *, prefer_x64: bool = True, host_arch: str = "") -> dict[str, Path]:
+    """Indexiert alle Dateien eines DriverStore-Ordners schnell per os.scandir (bevorzugt Host-Architektur)."""
+    arch_up = (host_arch or platform.machine()).upper()
+    pref_markers = ("\\arm64\\", "\\arm\\") if "ARM" in arch_up else ("\\amd64\\", "\\x64\\", "\\win64\\")
+    foreign_markers = (
+        ("\\x86\\", "\\i386\\", "\\win32\\", "\\amd64\\", "\\x64\\")
+        if "ARM" in arch_up
+        else ("\\x86\\", "\\i386\\", "\\win32\\", "\\arm64\\", "\\arm\\")
+    )
     by_lower: dict[str, Path] = {}
     stack = [folder]
     while stack:
@@ -323,9 +330,11 @@ def _index_folder_files_lower(folder: str, *, prefer_x64: bool = True) -> dict[s
                             elif prefer_x64:
                                 new_low = entry.path.lower()
                                 old_low = str(by_lower[key]).lower()
-                                new_is_x64 = ("\\amd64\\" in new_low or "\\x64\\" in new_low)
-                                old_is_x86 = ("\\x86\\" in old_low or "\\i386\\" in old_low)
-                                if new_is_x64 or old_is_x86:
+                                new_is_pref = any(m in new_low for m in pref_markers)
+                                old_is_pref = any(m in old_low for m in pref_markers)
+                                old_is_foreign = any(m in old_low for m in foreign_markers)
+                                new_is_foreign = any(m in new_low for m in foreign_markers)
+                                if (new_is_pref and not old_is_pref) or (old_is_foreign and not new_is_foreign):
                                     by_lower[key] = p
                     except OSError:
                         pass
@@ -345,7 +354,8 @@ def _scan_oem_sys_files_and_hvci(
     }
     missing: list[dict[str, str]] = []
     hvci_bad: list[PeHvciResult] = []
-    host_64 = platform.machine().upper() in ("AMD64", "X86_64", "ARM64")
+    host_arch_up = platform.machine().upper()
+    host_64 = host_arch_up in ("AMD64", "X86_64", "ARM64")
     sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
     sys_drivers_dir = sys_root / "System32" / "drivers"
     sys32_dir = sys_root / "System32"
@@ -360,7 +370,7 @@ def _scan_oem_sys_files_and_hvci(
             continue
 
         store_dir = Path(pkg.store_folder)
-        existing_by_lower = _index_folder_files_lower(pkg.store_folder, prefer_x64=host_64)
+        existing_by_lower = _index_folder_files_lower(pkg.store_folder, prefer_x64=host_64, host_arch=host_arch_up)
         seen_pkg_files: set[str] = set()
 
         for declared in pkg.files:
@@ -398,7 +408,22 @@ def _scan_oem_sys_files_and_hvci(
                     )
 
             if found and found.suffix.lower() == ".sys":
-                key_p = str(found).lower()
+                found_low = str(found).lower()
+                stem_low = found.stem.lower()
+                is_foreign_sys = False
+                if host_arch_up in ("AMD64", "X86_64"):
+                    is_foreign_sys = (
+                        any(m in found_low for m in ("\\x86\\", "\\i386\\", "\\win32\\", "\\arm64\\", "\\arm\\"))
+                        or bool(re.search(r"(?:^|[._-])(?:arm64|x86|i386|win32)(?:[._-]|$)", stem_low))
+                    )
+                elif "ARM" in host_arch_up:
+                    is_foreign_sys = (
+                        any(m in found_low for m in ("\\x86\\", "\\i386\\", "\\win32\\", "\\amd64\\", "\\x64\\", "\\win64\\"))
+                        or bool(re.search(r"(?:^|[._-])(?:amd64|x64|win64|x86|i386|win32)(?:[._-]|$)", stem_low))
+                    )
+                if is_foreign_sys:
+                    continue
+                key_p = found_low
                 if key_p in checked_sys_paths:
                     continue
                 checked_sys_paths.add(key_p)

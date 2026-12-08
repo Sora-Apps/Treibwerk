@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "Treibwerk"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 GITHUB_REPO = "Sora-Apps/Treibwerk"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -156,6 +156,8 @@ CLEANUP_EXCLUDED_CLASS_GUIDS: dict[str, str] = {
     "{1ed2bbf9-11f0-4084-b21f-ad83a8e6dcdc}": "Drucker",
     "{49ce6ac8-6f86-11d2-b1e5-0080c72e74a2}": "Drucker",
     "{48721b56-6795-11d2-b1a8-0080c72e74a2}": "Drucker",
+    "{c30ecea0-11ef-4ef9-b02e-6af81e6e65c0}": "Drucker",
+    "{4658ee7e-f050-11d1-b6bd-00c04fa372a7}": "Drucker",
     "{4d36e96b-e325-11ce-bfc1-08002be10318}": "Tastatur",
     "{4d36e96f-e325-11ce-bfc1-08002be10318}": "Maus",
 }
@@ -165,6 +167,8 @@ CLEANUP_EXCLUDED_CLASS_NAMES: dict[str, str] = {
     "printer": "Drucker",
     "printqueue": "Drucker",
     "printerupgrade": "Drucker",
+    "wsdprintdevice": "Drucker",
+    "pnpprinters": "Drucker",
     "dot4": "Drucker",
     "dot4print": "Drucker",
     "keyboard": "Tastatur",
@@ -335,3 +339,120 @@ DEFAULT_WATCHDOG_SECONDS = 25
 
 # Alter in Tagen, ab dem ein Treiber als "älter" markiert wird (Hinweis, kein Zwang)
 DRIVER_AGE_NOTICE_DAYS = 730  # 2 Jahre
+
+# ---------------------------------------------------------------------------
+# OEM-Begleitsoftware- / Bloatware-Erkennung (Monitor-/SWC-Companion-Apps)
+# ---------------------------------------------------------------------------
+OEM_COMPANION_BLOATWARE_MARKERS: tuple[str, ...] = (
+    "displaywidget",
+    "display widget",
+    "asusmonitorcontrol",
+    "displaywidgetcenter",
+    "armoury crate",
+    "armourycrate",
+    "aura creator",
+    "myasus",
+    "msi center",
+    "dragon center",
+    "mystic light",
+    "gigabyte control center",
+    "aorus engine",
+    "lenovo vantage",
+    "lenovo now",
+    "omen gaming hub",
+    "hp jumpstart",
+    "hp system event",
+    "dell supportassist",
+    "alienware command center",
+    "acer care center",
+    "predator sense",
+    "nitrosense",
+    "razer synapse",
+    "razer game manager",
+    "razer installer",
+    "corsair icue",
+    "logitech g hub",
+    "steelseries gg",
+    "steelseries engine",
+    "nahimic companion",
+    "monitor support application",
+    "lg monitor app",
+    "lgmonitorapp",
+    "onscreen control",
+)
+
+_CORE_HARDWARE_VENDORS: tuple[str, ...] = (
+    "realtek",
+    "intel",
+    "nvidia",
+    "amd",
+    "advanced micro devices",
+    "qualcomm",
+    "mediatek",
+    "broadcom",
+    "synaptics",
+    "elan",
+    "killer",
+    "dolby",
+    "dts",
+    "creative",
+    "microsoft",
+    "conexant",
+    "cirrus",
+)
+
+_COMPANION_OEMS: tuple[str, ...] = (
+    "asustek",
+    "asus",
+    "gigabyte",
+    "giga-byte",
+    "micro-star",
+    "msi",
+    "asrock",
+    "razer",
+    "benq",
+    "viewsonic",
+    "aoc",
+    "lg electronics",
+    "lg monitor",
+    "acer",
+    "alienware",
+    "corsair",
+    "steelseries",
+    "hp inc",
+    "hewlett-packard",
+    "dell inc",
+    "lenovo",
+)
+
+
+def _has_boundary_token(blob: str, token: str) -> bool:
+    import re
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", blob))
+
+
+def is_oem_companion_bloatware_candidate(
+    title: str,
+    driver_class: str = "",
+    provider: str = "",
+    manufacturer: str = "",
+    model: str = "",
+    hwid: str = "",
+) -> bool:
+    """Erkennt OEM-Begleitsoftware/-Installer (z. B. DisplayWidget Center), damit echte Hardwaretreiber unberührt bleiben."""
+    name_blob = f"{title} {model} {hwid}".lower()
+    if any(marker in name_blob for marker in OEM_COMPANION_BLOATWARE_MARKERS):
+        return True
+
+    cls_low = (driver_class or "").strip().lower()
+    hwid_up = (hwid or "").strip().upper()
+    has_swc_hwid = any(tok.startswith("SWC\\") for tok in hwid_up.split())
+
+    if cls_low in ("softwarecomponent", "extension") or has_swc_hwid:
+        vendor_blob = f"{provider} {manufacturer} {title}".lower()
+        has_core_vendor = any(_has_boundary_token(vendor_blob, v) for v in _CORE_HARDWARE_VENDORS)
+        has_companion_oem = any(_has_boundary_token(vendor_blob, o) for o in _COMPANION_OEMS)
+        if not has_core_vendor and has_companion_oem:
+            return True
+
+    return False

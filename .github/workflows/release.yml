@@ -14,10 +14,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Python einrichten
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.13'
 
@@ -62,7 +62,7 @@ jobs:
           Write-Host "Verifiziert: $content"
 
       - name: Artefakte hochladen
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Treibwerk-Setup
           path: |
@@ -85,7 +85,7 @@ jobs:
 
       - name: GitHub Release veröffentlichen (aus CHANGELOG.md)
         if: startsWith(github.ref, 'refs/tags/v') && env.USE_BODY_PATH == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           body_path: release_notes.md
           files: |
@@ -94,7 +94,7 @@ jobs:
 
       - name: GitHub Release veröffentlichen (Fallback)
         if: startsWith(github.ref, 'refs/tags/v') && env.USE_BODY_PATH != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |

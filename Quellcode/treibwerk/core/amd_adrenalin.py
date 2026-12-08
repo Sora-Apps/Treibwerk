@@ -214,8 +214,10 @@ def install_amd_driver_only_infs(
 
     logs: list[str] = []
     needs_reboot = False
-    installed_any = False
+    installed_display = False
+    first_display_err = 0
     for idx, inf in enumerate(inf_paths, start=1):
+        is_audio = "hdmi" in inf.name.lower() or "audio" in inf.name.lower()
         if progress_cb:
             progress_cb(f"Installiere AMD-Treiber ({idx}/{len(inf_paths)}): {inf.name}...")
         rc, stdout, stderr = run_cmd(
@@ -226,14 +228,21 @@ def install_amd_driver_only_infs(
         logs.append(f"[{inf.name}] Code {rc}: {out_txt}")
         if rc == 3010:
             needs_reboot = True
-            installed_any = True
+            if not is_audio:
+                installed_display = True
         elif rc == 0:
-            installed_any = True
+            if not is_audio:
+                installed_display = True
         elif rc != 259:
-            return rc, "\n".join(logs)
+            if is_audio:
+                logs.append(f"[Hinweis] Optionale Audio-INF {inf.name} mit Code {rc} übersprungen.")
+            else:
+                first_display_err = rc
+                if not installed_display:
+                    return rc, "\n".join(logs)
 
-    if not installed_any:
-        return 259, "\n".join(logs)
+    if not installed_display:
+        return (first_display_err or 259), "\n".join(logs)
     return (3010 if needs_reboot else 0), "\n".join(logs)
 
 

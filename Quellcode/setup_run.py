@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from PyQt6.QtCore import QThread, Qt, pyqtSignal
+from PyQt6.QtCore import QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QApplication,
@@ -80,8 +80,8 @@ class _InPlaceUpdateWorker(QThread):
     finished_ok = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, opts: dict[str, Any]) -> None:
-        super().__init__()
+    def __init__(self, opts: dict[str, Any], parent: Optional[QDialog] = None) -> None:
+        super().__init__(parent)
         self._opts = opts
 
     def run(self) -> None:
@@ -101,8 +101,8 @@ class _InPlaceUpdateWorker(QThread):
 class InPlaceUpdateDialog(QDialog):
     """Kompakter Fortschrittsdialog für das nahtlose In-Place-App-Update."""
 
-    def __init__(self, opts: dict[str, Any]) -> None:
-        super().__init__()
+    def __init__(self, opts: dict[str, Any], parent: Optional[QDialog] = None) -> None:
+        super().__init__(parent)
         self._opts = opts
         self._running = True
         self.error_message = ""
@@ -144,11 +144,12 @@ class InPlaceUpdateDialog(QDialog):
         self.prg.setTextVisible(False)
         root.addWidget(self.prg)
 
-        self._worker = _InPlaceUpdateWorker(opts)
+        self._worker = _InPlaceUpdateWorker(opts, parent=self)
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_ok.connect(self._on_done)
         self._worker.failed.connect(self._on_failed)
-        self._worker.start()
+        self._worker.finished.connect(self._worker.deleteLater)
+        QTimer.singleShot(0, self._worker.start)
 
     def _on_progress(self, idx: int, total: int, filename: str) -> None:
         if total > 0:
@@ -158,11 +159,15 @@ class InPlaceUpdateDialog(QDialog):
 
     def _on_done(self, res: InstallResult) -> None:
         self._running = False
+        if self._worker is not None:
+            self._worker.wait(5000)
         self.result = res
         self.accept()
 
     def _on_failed(self, err: str) -> None:
         self._running = False
+        if self._worker is not None:
+            self._worker.wait(5000)
         self.error_message = err
         self.reject()
 

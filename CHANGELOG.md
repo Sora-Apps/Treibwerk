@@ -2,6 +2,18 @@
 
 Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/lang/de/) dokumentiert.
 
+## [1.4.0] - 2026-12-08
+
+### Neu
+- **Monitor-Farbprofile (*Werkzeuge → Anzeige & Farbprofile*):** Offizielle WHQL-Monitorpakete im Katalogscan (`MONITOR\`/`DISPLAY\`-HWIDs ab 2012, ohne generische Platzhalter und mit aktivem Companion-Bloatware-Schutz), Offline-EDID→ICC-v2.4-Farbprofilgenerator (Bradford-D50-Adaption, sRGB-/DCI-P3-Abdeckung, `mscms.dll`-Validierung & WCS-Zuordnung), Import eigener `.icm`/`.icc`-Profile, Standardprofil-Reset, Direktstart der Windows-Farbverwaltung (`colorcpl.exe`) sowie Audit-Protokollierung (`COLOR_PROFILE`).
+- **Druckertreiber- & Print-Spooler-Unterstützung:** Erkennung von `SWD\PRINTENUM\`-, `USBPRINT\`- und `WSDPRINT\`-HWIDs, OEM-über-Inbox-Upgrades ab 2012, Entpacken komprimierter `MSCF`/`SZDD`-Dateien (`*.??_` via `expand.exe`) in Check 7, Microsoft-Redistributable-Co-Installer-Erkennung (`dpinst*.exe`, `WdfCoInstaller*.dll`, `WinUSBCoInstaller*.dll`), Live-Spooler-Versionsabgleich beim Scan sowie automatische Spooler-Bindung (`Add-PrinterDriver` + `Set-Printer` weg vom `Microsoft IPP Class Driver`).
+- **Treiber Export & Import (*Protokoll → Treiber Export & Import*):** Neuer 4. Reiter mit tabellarischer OEM-Treiber-Auswahl (*Nur wichtige Treiber* / *Alle OEM-Treiber* / Kategorien), SHA-256-Manifest (`treibwerk_export.json`), `Install_Exported_Drivers.bat` sowie WHQL-geprüftem Import.
+- **Erweiterter Runtimes- & Codecs-Katalog (25 Einträge):** VC++ 2005–2022/2026 (x64/x86), DirectX Legacy, .NET Desktop 6/8/9/10, Java 21 LTS (Eclipse Temurin JRE) & Java 8 JRE, Edge WebView2, XNA 4.0 (`.msi`-Fallback), OpenAL, NVIDIA PhysX, **K-Lite Codec Pack (Basic)** (inkl. Erkennung aller K-Lite-Editionen) & Vulkan sowie neuer 1-Klick-Button **Alle fehlenden installieren**.
+
+### Behoben & Verbessert
+- **Multi-INF/Multi-CAT WHQL-Prüfung & OEM-Bloatware-Filter:** Falsch-positiven `MANIPULATIONSWARNUNG`-Block bei Multi-INF/Multi-CAT-Paketen (z. B. Intel Wi-Fi 6E AX210) über OS-Build-Tiebreak und Geschwister-INF/-CAT-Scoping behoben; OEM-Companion-Bloatware (`SoftwareComponent`/`Extension`, ASUS DisplayWidget/Armoury Crate, Gigabyte Control Center, LG Monitor App sowie Monitor-INFs mit `AddSoftware`/`.exe`) wird gezielt blockiert, während reine Monitor-`.icm`-Profile und echte Hardwarekomponenten erhalten bleiben.
+- **UI-Verschlankung & Tiefenprüfung:** Tab 1 unter *Protokoll* auf **Treiber-Rollback** verschlankt, redundante Pop-Out-Geräteliste (`btn_toggle_uptodate`) und Schnellkachel *DriverStore-Bereinigung* aus *Updates* entfernt sowie weitere Fehler aus dem 4-Winkel-Tiefenaudit bereinigt (132 automatisierte Tests).
+
 ## [1.3.0] - 2026-12-07
 
 ### Neu

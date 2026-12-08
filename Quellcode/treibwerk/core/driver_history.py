@@ -96,8 +96,10 @@ def _normalize_device_map(source: list[DeviceInfo] | dict[str, object]) -> dict[
 
 def _detect_origin(
     prev_ts: str,
+    curr_ts: str,
     audit_events: Optional[list[AuditEvent]],
     *,
+    instance_id: str = "",
     device_name: str,
     old_driver: str,
     new_driver: str,
@@ -106,24 +108,30 @@ def _detect_origin(
     if not audit_events:
         return "Extern / Windows Update"
 
-    needles: list[str] = []
-    for cand in (device_name, new_driver, old_driver, new_version):
-        s = (cand or "").strip().lower()
-        if len(s) >= 4:
-            needles.append(s)
-    if not needles:
-        return "Extern / Windows Update"
+    inst_l = (instance_id or "").strip().lower()
+    dev_l = (device_name or "").strip().lower()
+    new_drv_l = (new_driver or "").strip().lower()
+    old_drv_l = (old_driver or "").strip().lower()
+    new_ver_l = (new_version or "").strip().lower()
 
     for ev in audit_events:
         if (ev.category or "").upper() not in ("INSTALL", "ROLLBACK"):
             continue
         if (ev.severity or "").upper() != "SUCCESS":
             continue
-        if prev_ts and (ev.timestamp or "") and ev.timestamp < prev_ts:
+        ev_ts = (ev.timestamp or "").strip()
+        if prev_ts and ev_ts and ev_ts < prev_ts:
+            continue
+        if curr_ts and ev_ts and ev_ts > curr_ts:
             continue
         hay = f"{ev.target or ''} {ev.details or ''}".lower()
-        if any(n in hay for n in needles):
+        if inst_l and len(inst_l) >= 6 and inst_l in hay:
             return "Treibwerk"
+        if dev_l and len(dev_l) >= 4 and dev_l in hay:
+            return "Treibwerk"
+        if new_drv_l and len(new_drv_l) >= 5 and new_drv_l != "oem" and new_drv_l in hay:
+            if (new_ver_l and new_ver_l in hay) or (old_drv_l and old_drv_l in hay):
+                return "Treibwerk"
     return "Extern / Windows Update"
 
 
@@ -133,6 +141,7 @@ def diff_driver_snapshots(
     *,
     curr_timestamp: str = "",
     audit_events: Optional[list[AuditEvent]] = None,
+    enforce_curr_ts: bool = True,
 ) -> SnapshotDiffResult:
     """Vergleicht zwei Geräte-Snapshots und erkennt Treiberwechsel sowie deren Herkunft."""
     ts_now = (
@@ -155,7 +164,9 @@ def diff_driver_snapshots(
             if cur["driver_name"] or cur["driver_version"]:
                 origin = _detect_origin(
                     prev_ts,
+                    ts_now if enforce_curr_ts else "",
                     audit_events,
+                    instance_id=cur["instance_id"],
                     device_name=cur["description"],
                     old_driver="",
                     new_driver=cur["driver_name"],
@@ -195,7 +206,9 @@ def diff_driver_snapshots(
 
             origin = _detect_origin(
                 prev_ts,
+                ts_now if enforce_curr_ts else "",
                 audit_events,
+                instance_id=cur["instance_id"],
                 device_name=cur["description"] or old["description"],
                 old_driver=old_drv,
                 new_driver=new_drv,
@@ -252,9 +265,12 @@ def record_scan_snapshot_and_diff(
     """Vergleicht den aktuellen Scan mit dem letzten Snapshot und speichert bei Bedarf einen neuen."""
     snaps = audit_db.get_driver_snapshots(limit=1)
     prev = snaps[0] if snaps else None
-    events = audit_db.get_audit_events(limit=200)
+    events = (
+        audit_db.get_audit_events(category="INSTALL", limit=200)
+        + audit_db.get_audit_events(category="ROLLBACK", limit=200)
+    )
     ts_now = (scanned_at or "").strip() or datetime.now().isoformat(timespec="seconds")
-    diff = diff_driver_snapshots(prev, devices, curr_timestamp=ts_now, audit_events=events)
+    diff = diff_driver_snapshots(prev, devices, curr_timestamp=ts_now, audit_events=events, enforce_curr_ts=False)
     if prev is None or diff.changes:
         audit_db.save_driver_snapshot(build_snapshot_payload(devices), created_at=ts_now)
     return diff
@@ -268,7 +284,10 @@ def load_latest_snapshot_diff(audit_db: AuditDatabase) -> SnapshotDiffResult:
             current_timestamp=str(snaps[0]["created_at"]) if snaps else "",
             has_previous_snapshot=False,
         )
-    events = audit_db.get_audit_events(limit=200)
+    events = (
+        audit_db.get_audit_events(category="INSTALL", limit=200)
+        + audit_db.get_audit_events(category="ROLLBACK", limit=200)
+    )
     return diff_driver_snapshots(
         snaps[1],
         snaps[0],

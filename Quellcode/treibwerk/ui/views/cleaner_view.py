@@ -302,7 +302,8 @@ class CleanerView(QWidget):
         self.cmb_filter.setEnabled(not self._is_busy)
         self.inp_search.setEnabled(not self._is_busy)
         for card in self._cards:
-            card.chk.setEnabled(not self._is_busy)
+            can_clean = card.assessment.eligible_for_cleanup and not card.assessment.hard_locked
+            card.chk.setEnabled((not self._is_busy) and can_clean)
         self.btn_execute.setEnabled(not self._is_busy and len(self._get_selected_assessments()) > 0)
         self.btn_select_recommended.setEnabled(not self._is_busy and bool(self._all_assessments))
         self.btn_select_all_cleanable.setEnabled(not self._is_busy and bool(self._all_assessments))
@@ -402,7 +403,8 @@ class CleanerView(QWidget):
             for a in self._visible_assessments:
                 pub_l = a.package.published_name.lower()
                 card = CleanerCardWidget(a, checked=(pub_l in self._selected_infs))
-                card.chk.setEnabled(not self._is_busy)
+                can_clean = a.eligible_for_cleanup and not a.hard_locked
+                card.chk.setEnabled((not self._is_busy) and can_clean)
                 card.toggled.connect(self._on_card_toggled)
                 self._cards.append(card)
                 self.cards_layout.addWidget(card)

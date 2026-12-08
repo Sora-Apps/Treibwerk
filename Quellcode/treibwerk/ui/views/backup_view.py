@@ -34,9 +34,11 @@ from treibwerk.models import (
     AuditEvent,
     BackupEntry,
     CleanupAssessment,
+    DriverPackage,
     SystemHealthReport,
 )
 from treibwerk.ui.theme import ElidedLabel, StatCard, format_tooltip, get_palette, make_section_header
+from treibwerk.utils.inf_parser import parse_version_tuple
 
 _AUDIT_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("ALLE", "Alle Kategorien"),
@@ -68,6 +70,41 @@ _BACKUP_TYPE_DE: dict[str, str] = {
     "INBOX_FALLBACK": "Inbox-Rückfall",
 }
 
+_IMPORTANT_EXPORT_CLASSES: set[str] = {
+    "display",
+    "net",
+    "media",
+    "audioendpoint",
+    "audioprocessingobject",
+    "system",
+    "scsiadapter",
+    "hdc",
+    "diskdrive",
+    "bluetooth",
+    "usb",
+    "usbdevice",
+    "printer",
+    "monitor",
+    "camera",
+    "image",
+    "hidclass",
+    "keyboard",
+    "mouse",
+    "biometric",
+    "securitydevice",
+    "securitydevices",
+    "firmware",
+    "processor",
+    "sensor",
+    "ports",
+    "battery",
+    "computeaccelerator",
+    "neuralprocessor",
+    "modem",
+    "sdhost",
+    "smartcardreader",
+}
+
 
 def _format_timestamp_de(ts: str) -> str:
     """Formatiert ISO-Zeitstempel ('2026-12-07T13:24:22') nach '07.12.2026, 13:24'."""
@@ -84,17 +121,17 @@ def _format_timestamp_de(ts: str) -> str:
 
 
 class BackupView(QWidget):
-    """Schlanke Ansicht für Offline-Netzwerktreiber-Export, Berichte und Sicherheitsprotokoll."""
+    """Schlanke Ansicht für Treiber-Rollback, Sicherheitsprotokoll, Treiber-Verlauf sowie Treiber-Export & -Import."""
 
-    request_export_network = pyqtSignal(str)
-    request_export_html = pyqtSignal()
-    request_export_json = pyqtSignal()
+    request_import_drivers = pyqtSignal()
     request_filter_audit = pyqtSignal(str)
     request_rollback_backup = pyqtSignal(object)   # BackupEntry
     request_verify_backup = pyqtSignal(object)     # BackupEntry
     request_delete_backup = pyqtSignal(object)     # BackupEntry
     request_manual_backup = pyqtSignal()
     request_save_snapshot = pyqtSignal()
+    request_refresh_export_drivers = pyqtSignal()
+    request_export_selected_packages = pyqtSignal(list, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -103,6 +140,13 @@ class BackupView(QWidget):
         self._visible_backups: list[BackupEntry] = []
         self._snapshot_diff: Optional[SnapshotDiffResult] = None
         self._visible_history: list[DriverChangeEntry] = []
+        self._exp_all_packages: list[DriverPackage] = []
+        self._exp_dev_names_by_inf: dict[str, str] = {}
+        self._exp_active_infs: set[str] = set()
+        self._exp_visible_packages: list[DriverPackage] = []
+        self._exp_checked_infs: set[str] = set()
+        self._exp_loaded: bool = False
+        self._exp_syncing_checks: bool = False
         self._busy: bool = False
         self._theme_mode: str = "dark"
 
@@ -113,14 +157,14 @@ class BackupView(QWidget):
         root.addWidget(
             make_section_header(
                 "Sicherung & Protokoll",
-                "Offline-Netzwerktreiber-Export, Systemberichte (HTML/JSON) und Sicherheitsprotokoll.",
+                "Treiber-Rollback, Sicherheitsprotokoll, Treiber-Verlauf sowie gezielter Treiber-Export & -Import.",
             )
         )
 
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
 
-        # --- Tab 1: Export & Berichte ---
+        # --- Tab 1: Treiber-Rollback ---
         t1 = QWidget()
         t1_lay = QVBoxLayout(t1)
         t1_lay.setContentsMargins(12, 10, 12, 10)
@@ -134,29 +178,6 @@ class BackupView(QWidget):
         for sc in (self.card_sys, self.card_backups, self.card_audit):
             stats_row.addWidget(sc, 1)
         t1_lay.addLayout(stats_row)
-
-        exp_row = QHBoxLayout()
-        exp_row.setSpacing(12)
-        exp_row.addWidget(
-            self._make_card(
-                "Offline-Netzwerktreiber exportieren",
-                "Sichert alle aktiven LAN-/WLAN-Treiber inklusive Install_Network_Drivers.bat auf einen USB-Stick oder Ordner für eine Windows-Neuinstallation.",
-                [("Netzwerktreiber exportieren...", self._pick_net_folder, "primary")],
-            ),
-            1,
-        )
-        exp_row.addWidget(
-            self._make_card(
-                "System- & WHQL-Bericht exportieren",
-                "Erstellt einen vollständigen HTML- oder JSON-Bericht über Hardware, WHQL-Status, Treiberprüfungen und Bereinigungsanalyse.",
-                [
-                    ("HTML-Bericht speichern", self.request_export_html.emit, "primary"),
-                    ("JSON speichern", self.request_export_json.emit, ""),
-                ],
-            ),
-            1,
-        )
-        t1_lay.addLayout(exp_row)
 
         # Portabler Datenspeicher & letzte Sicherungen
         vault_card = QFrame()
@@ -264,7 +285,7 @@ class BackupView(QWidget):
         v_lay.addWidget(self.lbl_backup_status)
 
         t1_lay.addWidget(vault_card, 1)
-        self.tabs.addTab(t1, "Export && Berichte")
+        self.tabs.addTab(t1, "Treiber-Rollback")
 
         # --- Tab 2: Persistentes Sicherheitsprotokoll ---
         t2 = QWidget()
@@ -342,39 +363,11 @@ class BackupView(QWidget):
 
         self.tabs.addTab(t2, "Sicherheitsprotokoll")
         self.tabs.addTab(self._build_history_tab(), "Treiber-Verlauf")
+        self.tabs.addTab(self._build_export_import_tab(), "Treiber Export && Import")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
 
     def selected_audit_category(self) -> str:
         return str(self.cmb_cat.currentData() or "ALLE")
-
-    def _make_card(self, title: str, desc: str, buttons: list[tuple[str, object, str]]) -> QFrame:
-        card = QFrame()
-        card.setObjectName("Card")
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 12, 16, 12)
-        lay.setSpacing(6)
-        t = QLabel(title)
-        t.setProperty("role", "section")
-        lay.addWidget(t)
-        d = QLabel(desc)
-        d.setProperty("role", "muted")
-        d.setWordWrap(True)
-        lay.addWidget(d)
-        lay.addStretch(1)
-        row = QHBoxLayout()
-        for txt, cb, var in buttons:
-            b = QPushButton(txt)
-            if var:
-                b.setProperty("variant", var)
-            b.clicked.connect(cb)
-            row.addWidget(b)
-        row.addStretch()
-        lay.addLayout(row)
-        return card
-
-    def _pick_net_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Zielordner für Offline-Netzwerktreiber wählen")
-        if folder:
-            self.request_export_network.emit(folder)
 
     def update_overview(
         self,
@@ -473,13 +466,22 @@ class BackupView(QWidget):
     def set_busy(self, busy: bool, msg: str = "") -> None:
         self._busy = bool(busy)
         self.btn_manual_backup.setEnabled(not self._busy)
+        self.btn_exp_reload.setEnabled(not self._busy)
+        self.btn_imp_folder.setEnabled(not self._busy)
+        self.btn_exp_all.setEnabled(not self._busy)
+        self.btn_exp_none.setEnabled(not self._busy)
         if msg:
             self.lbl_backup_status.setText(msg)
             self.lbl_backup_status.setVisible(True)
+            self.lbl_exp_status.setText(msg)
+            self.lbl_exp_status.setVisible(True)
         elif not self._busy:
             self.lbl_backup_status.setText("")
             self.lbl_backup_status.setVisible(False)
+            self.lbl_exp_status.setText("")
+            self.lbl_exp_status.setVisible(False)
         self._update_backup_action_state()
+        self._update_export_btn_state()
 
     def _update_backup_action_state(self) -> None:
         entry = self.selected_backup()
@@ -575,189 +577,26 @@ class BackupView(QWidget):
 
     def set_theme_mode(self, mode: str) -> None:
         self._theme_mode = "light" if mode == "light" else "dark"
+        pal = get_palette(self._theme_mode)
         last_score = getattr(self, "_last_health_score", None)
         if last_score is not None:
-            pal = get_palette(self._theme_mode)
             score_col = pal["ok"] if last_score >= 85 else (pal["warn"] if last_score >= 60 else pal["danger"])
             self.card_sys.lbl_value.setStyleSheet(f"font-size: 22px; font-weight: 700; color: {score_col};")
+        for r, entry in enumerate(self._visible_backups):
+            it_stat = self.tbl_backups.item(r, 5)
+            if it_stat is None:
+                continue
+            is_inbox_fb = (entry.backup_type or "").upper() == "INBOX_FALLBACK"
+            dir_exists = bool(entry.backup_path) and Path(entry.backup_path).is_dir()
+            if entry.restored_at:
+                col = pal["ok"]
+            elif is_inbox_fb or dir_exists:
+                col = pal["cyan"]
+            else:
+                col = pal["danger"]
+            it_stat.setForeground(QColor(col))
         self._render_audit_table()
         self._render_history_table()
-
-    def _build_history_tab(self) -> QWidget:
-        t3 = QWidget()
-        t3_lay = QVBoxLayout(t3)
-        t3_lay.setContentsMargins(12, 12, 12, 12)
-        t3_lay.setSpacing(8)
-
-        hdr = QHBoxLayout()
-        hdr.setSpacing(8)
-        lbl_h = QLabel("Treiber-Verlauf (Snapshot-Vergleich)")
-        lbl_h.setProperty("role", "section")
-        hdr.addWidget(lbl_h)
-        hdr.addStretch(1)
-
-        hdr.addWidget(QLabel("Filter:"))
-        self.cmb_history_filter = QComboBox()
-        self.cmb_history_filter.setMinimumWidth(190)
-        self.cmb_history_filter.addItem("Alle Änderungen", "ALL")
-        self.cmb_history_filter.addItem("Nur Treiberwechsel", "SWAPS")
-        self.cmb_history_filter.addItem("Nur Extern / Windows Update", "EXTERNAL")
-        self.cmb_history_filter.currentIndexChanged.connect(self._render_history_table)
-        hdr.addWidget(self.cmb_history_filter)
-
-        self.btn_save_snapshot = QPushButton("Snapshot speichern")
-        self.btn_save_snapshot.setToolTip("Speichert den aktuellen Geräte- & Treiberstand als Vergleichspunkt")
-        self.btn_save_snapshot.setEnabled(False)
-        self.btn_save_snapshot.clicked.connect(self.request_save_snapshot.emit)
-        hdr.addWidget(self.btn_save_snapshot)
-        t3_lay.addLayout(hdr)
-
-        info_box = QFrame()
-        info_box.setObjectName("BannerInfo")
-        ib_lay = QHBoxLayout(info_box)
-        ib_lay.setContentsMargins(12, 8, 12, 8)
-        self.lbl_history_summary = QLabel(
-            "Noch keine zwei Systemscans vorhanden — ab dem zweiten Scan zeigt Treibwerk automatisch, "
-            "welche Treiber durch Treibwerk oder Windows Update verändert wurden."
-        )
-        self.lbl_history_summary.setProperty("role", "muted")
-        self.lbl_history_summary.setWordWrap(True)
-        ib_lay.addWidget(self.lbl_history_summary, 1)
-        t3_lay.addWidget(info_box)
-
-        self.tbl_history = QTableWidget(0, 6)
-        self.tbl_history.setHorizontalHeaderLabels(
-            ["Änderung", "Gerät", "Vorher", "Aktuell", "Quelle", "Kategorie"]
-        )
-        self.tbl_history.verticalHeader().setVisible(False)
-        self.tbl_history.setAlternatingRowColors(True)
-        self.tbl_history.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.tbl_history.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.tbl_history.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.tbl_history.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.tbl_history.setWordWrap(False)
-        hhdr = self.tbl_history.horizontalHeader()
-        hhdr.setMinimumSectionSize(60)
-        hhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.tbl_history.setColumnWidth(0, 104)
-        hhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        self.tbl_history.setColumnWidth(2, 130)
-        hhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.tbl_history.setColumnWidth(3, 130)
-        hhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.tbl_history.setColumnWidth(4, 156)
-        hhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        self.tbl_history.setColumnWidth(5, 112)
-        t3_lay.addWidget(self.tbl_history, 1)
-        return t3
-
-    def set_snapshot_diff(
-        self,
-        diff: Optional[SnapshotDiffResult],
-        *,
-        snapshot_count: int = 0,
-        can_save_snapshot: bool = False,
-    ) -> None:
-        self._snapshot_diff = diff
-        self.btn_save_snapshot.setEnabled(bool(can_save_snapshot))
-        if diff is None or not diff.has_previous_snapshot:
-            if snapshot_count == 1:
-                self.lbl_history_summary.setText(
-                    f"Erster Basis-Snapshot gespeichert ({_format_timestamp_de(diff.current_timestamp) if diff else '-'}) — "
-                    "beim nächsten Systemscan werden Änderungen durch Windows Update oder Treibwerk hier aufgelistet."
-                )
-            else:
-                self.lbl_history_summary.setText(
-                    "Noch keine System-Snapshots vorhanden — führen Sie einen Systemscan durch, um den Treiber-Verlauf zu starten."
-                )
-        else:
-            prev_de = _format_timestamp_de(diff.previous_timestamp)
-            curr_de = _format_timestamp_de(diff.current_timestamp)
-            if not diff.changes:
-                self.lbl_history_summary.setText(
-                    f"Keine Treiberänderungen seit dem letzten Snapshot ({prev_de} → {curr_de})."
-                )
-            else:
-                self.lbl_history_summary.setText(
-                    f"Vergleich {prev_de} → {curr_de}: {len(diff.changes)} Änderung(en) erkannt "
-                    f"({diff.driver_swap_count} Treiberwechsel, {diff.external_change_count} extern / Windows Update)."
-                )
-        self._render_history_table()
-
-    def _render_history_table(self) -> None:
-        diff = self._snapshot_diff
-        if diff is None or not diff.has_previous_snapshot:
-            self._visible_history = []
-            self.tbl_history.setRowCount(0)
-            return
-
-        flt = str(self.cmb_history_filter.currentData() or "ALL")
-        rows: list[DriverChangeEntry] = []
-        for c in diff.changes:
-            if flt == "SWAPS" and c.change_type not in ("UPDATED", "DOWNGRADED", "CHANGED"):
-                continue
-            if flt == "EXTERNAL" and c.origin == "Treibwerk":
-                continue
-            rows.append(c)
-
-        self._visible_history = rows
-        self.tbl_history.setRowCount(len(rows))
-        pal = get_palette(self._theme_mode)
-        type_meta = {
-            "UPDATED": ("Aktualisiert", pal["ok"]),
-            "DOWNGRADED": ("Downgrade", pal["warn"]),
-            "CHANGED": ("Gewechselt", pal["cyan"]),
-            "ADDED": ("Neu erkannt", pal["accent"]),
-            "REMOVED": ("Entfernt", pal["danger"]),
-        }
-        for r, chg in enumerate(rows):
-            lbl_type, col_hex = type_meta.get(chg.change_type, (chg.change_type, pal["text_sec"]))
-            old_txt = (
-                f"{chg.old_driver} · v{chg.old_version}"
-                if (chg.old_driver and chg.old_version)
-                else (f"v{chg.old_version}" if chg.old_version else (chg.old_driver or "-"))
-            )
-            new_txt = (
-                f"{chg.new_driver} · v{chg.new_version}"
-                if (chg.new_driver and chg.new_version)
-                else (f"v{chg.new_version}" if chg.new_version else (chg.new_driver or "-"))
-            )
-            cls_de = get_class_display_name_de(chg.class_name, default="Sonstige")
-            tip = format_tooltip([
-                f"{chg.device_name} ({cls_de})",
-                f"Änderung: {lbl_type}",
-                f"Vorher: {old_txt}",
-                f"Aktuell: {new_txt}",
-                f"Quelle: {chg.origin}",
-                f"Instanz: {chg.instance_id}",
-            ])
-
-            it_t = QTableWidgetItem(lbl_type)
-            it_t.setForeground(QColor(col_hex))
-            f_b = it_t.font()
-            f_b.setBold(True)
-            it_t.setFont(f_b)
-            it_t.setToolTip(tip)
-
-            it_d = QTableWidgetItem(chg.device_name)
-            it_d.setToolTip(tip)
-            it_o = QTableWidgetItem(old_txt)
-            it_o.setToolTip(tip)
-            it_n = QTableWidgetItem(new_txt)
-            it_n.setToolTip(tip)
-            it_src = QTableWidgetItem(chg.origin)
-            it_src.setForeground(QColor(pal["cyan"] if chg.origin == "Treibwerk" else pal["warn"]))
-            it_src.setToolTip(tip)
-            it_cls = QTableWidgetItem(cls_de)
-            it_cls.setToolTip(tip)
-
-            self.tbl_history.setItem(r, 0, it_t)
-            self.tbl_history.setItem(r, 1, it_d)
-            self.tbl_history.setItem(r, 2, it_o)
-            self.tbl_history.setItem(r, 3, it_n)
-            self.tbl_history.setItem(r, 4, it_src)
-            self.tbl_history.setItem(r, 5, it_cls)
 
     def set_audit_events(self, events: list[AuditEvent]) -> None:
         self._all_audit_events = list(events)
@@ -1020,3 +859,299 @@ class BackupView(QWidget):
             if ev.details:
                 parts.append(ev.details)
             self.lbl_audit_detail.setText("  |  ".join(parts))
+
+    # ------------------------------------------------------------------
+    # Tab 4: Treiber Export & Import (tabellarisch)
+    # ------------------------------------------------------------------
+    def _build_export_import_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        flt_row = QHBoxLayout()
+        flt_row.setSpacing(8)
+        self.inp_exp_search = QLineEdit()
+        self.inp_exp_search.setPlaceholderText("Gerät, Treiber, Kategorie, OEM-Paket oder Anbieter suchen...")
+        self.inp_exp_search.setClearButtonEnabled(True)
+        self.inp_exp_search.textChanged.connect(self._render_export_table)
+        flt_row.addWidget(self.inp_exp_search, 1)
+
+        self.cmb_exp_filter = QComboBox()
+        self.cmb_exp_filter.addItem("Nur wichtige Treiber", "IMPORTANT")
+        self.cmb_exp_filter.addItem("Alle OEM-Treiber", "ALL")
+        self.cmb_exp_filter.setMinimumWidth(185)
+        self.cmb_exp_filter.currentIndexChanged.connect(self._render_export_table)
+        flt_row.addWidget(self.cmb_exp_filter)
+
+        self.btn_exp_reload = QPushButton("Treiber laden")
+        self.btn_exp_reload.clicked.connect(self.request_refresh_export_drivers.emit)
+        flt_row.addWidget(self.btn_exp_reload)
+        lay.addLayout(flt_row)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self.lbl_exp_summary = QLabel("Noch keine Treiber geladen — klicken Sie auf 'Treiber laden'.")
+        self.lbl_exp_summary.setProperty("role", "muted")
+        self.lbl_exp_summary.setWordWrap(True)
+        act_row.addWidget(self.lbl_exp_summary, 1)
+
+        self.btn_exp_all = QPushButton("Alle")
+        self.btn_exp_all.clicked.connect(lambda: self._set_export_visible_checked(True))
+        act_row.addWidget(self.btn_exp_all)
+
+        self.btn_exp_none = QPushButton("Keine")
+        self.btn_exp_none.clicked.connect(lambda: self._set_export_visible_checked(False))
+        act_row.addWidget(self.btn_exp_none)
+
+        self.btn_exp_selected = QPushButton("Exportieren (0)")
+        self.btn_exp_selected.setProperty("variant", "primary")
+        self.btn_exp_selected.setEnabled(False)
+        self.btn_exp_selected.clicked.connect(self._on_export_selected_clicked)
+        act_row.addWidget(self.btn_exp_selected)
+
+        self.btn_imp_folder = QPushButton("Importieren...")
+        self.btn_imp_folder.clicked.connect(self.request_import_drivers.emit)
+        act_row.addWidget(self.btn_imp_folder)
+        lay.addLayout(act_row)
+
+        self.tbl_export_drivers = QTableWidget(0, 6)
+        self.tbl_export_drivers.setHorizontalHeaderLabels(
+            ["", "Gerät / Treiber", "Kategorie", "OEM-Paket", "Version", "Anbieter"]
+        )
+        self.tbl_export_drivers.verticalHeader().setVisible(False)
+        self.tbl_export_drivers.setAlternatingRowColors(True)
+        self.tbl_export_drivers.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_export_drivers.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_export_drivers.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_export_drivers.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tbl_export_drivers.setWordWrap(False)
+
+        hdr = self.tbl_export_drivers.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_export_drivers.setColumnWidth(0, 34)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.tbl_export_drivers.setColumnWidth(2, 130)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.tbl_export_drivers.setColumnWidth(3, 90)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_export_drivers.setColumnWidth(4, 115)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.tbl_export_drivers.setColumnWidth(5, 135)
+
+        self.tbl_export_drivers.itemChanged.connect(self._on_export_item_changed)
+        lay.addWidget(self.tbl_export_drivers, 1)
+
+        self.lbl_exp_status = ElidedLabel("")
+        self.lbl_exp_status.setProperty("role", "muted")
+        self.lbl_exp_status.setVisible(False)
+        lay.addWidget(self.lbl_exp_status)
+
+        hint = QFrame()
+        hint.setObjectName("BannerInfo")
+        h_lay = QHBoxLayout(hint)
+        h_lay.setContentsMargins(12, 8, 12, 8)
+        lbl_h = QLabel(
+            "Standardmäßig werden alle wichtigen Hardware-Treiber (ohne Software-Komponenten & alte Duplikate) angezeigt. "
+            "Beim Import durchläuft jedes Paket den 10-Punkte-WHQL-Prüfer."
+        )
+        lbl_h.setProperty("role", "muted")
+        lbl_h.setWordWrap(True)
+        h_lay.addWidget(lbl_h, 1)
+        lay.addWidget(hint)
+        return w
+
+    def _on_tab_changed(self, idx: int) -> None:
+        if idx == 3 and not self._exp_loaded and not self._busy:
+            self.request_refresh_export_drivers.emit()
+
+    def set_exportable_drivers(self, inventory: Optional[SystemInventory]) -> None:
+        if inventory is None:
+            return
+        self._exp_all_packages = [
+            p for p in (inventory.oem_packages or [])
+            if (p.published_name or "").strip().lower().startswith("oem")
+        ]
+        valid_oems = {p.published_name.lower() for p in self._exp_all_packages}
+        self._exp_checked_infs &= valid_oems
+        self._exp_dev_names_by_inf = {}
+        self._exp_active_infs = set()
+        for dev in (inventory.connected_devices or []):
+            dn = (dev.driver_name or "").strip().lower()
+            if dn.startswith("oem"):
+                self._exp_active_infs.add(dn)
+                if dev.description and dn not in self._exp_dev_names_by_inf:
+                    self._exp_dev_names_by_inf[dn] = dev.description
+        self._exp_loaded = True
+
+        prev_data = str(self.cmb_exp_filter.currentData() or "IMPORTANT")
+        self.cmb_exp_filter.blockSignals(True)
+        try:
+            self.cmb_exp_filter.clear()
+            self.cmb_exp_filter.addItem("Nur wichtige Treiber", "IMPORTANT")
+            self.cmb_exp_filter.addItem("Alle OEM-Treiber", "ALL")
+            cats = sorted({
+                get_class_display_name_de(p.class_name)
+                for p in self._exp_all_packages
+                if p.class_name
+            })
+            for c in cats:
+                self.cmb_exp_filter.addItem(c, f"CAT:{c}")
+            idx_restore = self.cmb_exp_filter.findData(prev_data)
+            self.cmb_exp_filter.setCurrentIndex(idx_restore if idx_restore >= 0 else 0)
+        finally:
+            self.cmb_exp_filter.blockSignals(False)
+
+        self._render_export_table()
+
+    def _select_important_packages(self) -> list[DriverPackage]:
+        best_by_key: dict[tuple[str, str], DriverPackage] = {}
+        for p in self._exp_all_packages:
+            cls_low = (p.class_name or "").strip().lower()
+            if cls_low not in _IMPORTANT_EXPORT_CLASSES:
+                continue
+            orig = (p.original_name or p.published_name).strip().lower()
+            key = (cls_low, orig)
+            cur = best_by_key.get(key)
+            if cur is None:
+                best_by_key[key] = p
+                continue
+            p_rank = (
+                1 if p.published_name.lower() in self._exp_active_infs else 0,
+                parse_version_tuple(p.driver_version),
+                p.driver_date or "",
+            )
+            c_rank = (
+                1 if cur.published_name.lower() in self._exp_active_infs else 0,
+                parse_version_tuple(cur.driver_version),
+                cur.driver_date or "",
+            )
+            if p_rank > c_rank:
+                best_by_key[key] = p
+        return list(best_by_key.values())
+
+    def _render_export_table(self) -> None:
+        if not self._exp_loaded:
+            return
+        mode = str(self.cmb_exp_filter.currentData() or "IMPORTANT")
+        if mode == "IMPORTANT":
+            pool = self._select_important_packages()
+        elif mode.startswith("CAT:"):
+            want_cat = mode[4:]
+            pool = [p for p in self._exp_all_packages if get_class_display_name_de(p.class_name) == want_cat]
+        else:
+            pool = list(self._exp_all_packages)
+
+        q = self.inp_exp_search.text().strip().lower()
+        vis: list[DriverPackage] = []
+        for p in pool:
+            cat_de = get_class_display_name_de(p.class_name)
+            dev_name = self._exp_dev_names_by_inf.get(p.published_name.lower(), "")
+            disp = f"{dev_name} ({p.original_name})" if dev_name else (p.original_name or p.published_name)
+            if q:
+                blob = f"{disp} {cat_de} {p.published_name} {p.driver_version} {p.provider_name}".lower()
+                if q not in blob:
+                    continue
+            vis.append(p)
+
+        vis.sort(
+            key=lambda p: (
+                get_class_display_name_de(p.class_name).lower(),
+                (self._exp_dev_names_by_inf.get(p.published_name.lower()) or p.original_name or p.published_name).lower(),
+            )
+        )
+        self._exp_visible_packages = vis
+        self._exp_syncing_checks = True
+        try:
+            self.tbl_export_drivers.setRowCount(len(vis))
+            for r, p in enumerate(vis):
+                cat_de = get_class_display_name_de(p.class_name)
+                dev_name = self._exp_dev_names_by_inf.get(p.published_name.lower(), "")
+                disp = f"{dev_name} ({p.original_name})" if dev_name else (p.original_name or p.published_name)
+                tip = format_tooltip([
+                    disp,
+                    f"Kategorie: {cat_de}",
+                    f"OEM-Paket: {p.published_name}",
+                    f"Version: {p.driver_version or '-'} ({p.driver_date or '-'})",
+                    f"Anbieter: {p.provider_name or '-'}",
+                ])
+
+                it_chk = QTableWidgetItem("")
+                it_chk.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                it_chk.setCheckState(
+                    Qt.CheckState.Checked if p.published_name.lower() in self._exp_checked_infs else Qt.CheckState.Unchecked
+                )
+                it_disp = QTableWidgetItem(disp)
+                it_disp.setToolTip(tip)
+                it_cat = QTableWidgetItem(cat_de)
+                it_cat.setToolTip(tip)
+                it_oem = QTableWidgetItem(p.published_name)
+                it_oem.setToolTip(tip)
+                it_ver = QTableWidgetItem(p.driver_version or "-")
+                it_ver.setToolTip(tip)
+                it_prov = QTableWidgetItem(p.provider_name or "-")
+                it_prov.setToolTip(tip)
+
+                self.tbl_export_drivers.setItem(r, 0, it_chk)
+                self.tbl_export_drivers.setItem(r, 1, it_disp)
+                self.tbl_export_drivers.setItem(r, 2, it_cat)
+                self.tbl_export_drivers.setItem(r, 3, it_oem)
+                self.tbl_export_drivers.setItem(r, 4, it_ver)
+                self.tbl_export_drivers.setItem(r, 5, it_prov)
+                self.tbl_export_drivers.setRowHeight(r, 30)
+        finally:
+            self._exp_syncing_checks = False
+
+        self._update_export_btn_state()
+
+    def _on_export_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._exp_syncing_checks or item.column() != 0:
+            return
+        row = item.row()
+        if 0 <= row < len(self._exp_visible_packages):
+            key = self._exp_visible_packages[row].published_name.lower()
+            if item.checkState() == Qt.CheckState.Checked:
+                self._exp_checked_infs.add(key)
+            else:
+                self._exp_checked_infs.discard(key)
+            self._update_export_btn_state()
+
+    def _set_export_visible_checked(self, checked: bool) -> None:
+        self._exp_syncing_checks = True
+        try:
+            for r, p in enumerate(self._exp_visible_packages):
+                key = p.published_name.lower()
+                if checked:
+                    self._exp_checked_infs.add(key)
+                else:
+                    self._exp_checked_infs.discard(key)
+                it = self.tbl_export_drivers.item(r, 0)
+                if it is not None:
+                    it.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+        finally:
+            self._exp_syncing_checks = False
+        self._update_export_btn_state()
+
+    def _update_export_btn_state(self) -> None:
+        cnt = len(self._exp_checked_infs)
+        if self._exp_loaded:
+            self.lbl_exp_summary.setText(
+                f"{len(self._exp_visible_packages)} Treiber angezeigt (aus {len(self._exp_all_packages)} OEM-Paketen) · {cnt} ausgewählt"
+            )
+        self.btn_exp_selected.setText(f"Exportieren ({cnt})")
+        self.btn_exp_selected.setEnabled((not self._busy) and cnt > 0)
+
+    def _on_export_selected_clicked(self) -> None:
+        pkgs = [p for p in self._exp_all_packages if p.published_name.lower() in self._exp_checked_infs]
+        if not pkgs:
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Zielordner für Treiber-Export wählen",
+            str(Path.home() / "Documents"),
+        )
+        if folder:
+            self.request_export_selected_packages.emit(pkgs, folder)

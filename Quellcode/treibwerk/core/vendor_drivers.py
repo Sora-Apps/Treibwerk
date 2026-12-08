@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import email.utils
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -155,7 +156,10 @@ def _parse_size_string_to_bytes(size_str: str) -> int:
         return 0
     num = m.group(1)
     if "," in num and "." in num:
-        num = num.replace(",", "")
+        if num.rfind(",") > num.rfind("."):
+            num = num.replace(".", "").replace(",", ".")
+        else:
+            num = num.replace(",", "")
     elif re.fullmatch(r"\d{1,3}(?:,\d{3})+", num):
         num = num.replace(",", "")
     else:
@@ -191,8 +195,8 @@ def parse_vendor_date(date_str: str) -> str:
         return ""
     s = re.sub(r"^(?:Mo|Di|Mi|Do|Fr|Sa|So|Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-zäöü]*,?\s+", "", s, flags=re.I)
 
-    # Bereits ISO YYYY-MM-DD oder YYYY.MM.DD
-    m_iso = re.match(r"^(\d{4})[-.](\d{1,2})[-.](\d{1,2})$", s)
+    # Bereits ISO YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD oder ISO-Zeitstempel YYYY-MM-DDTHH:MM...
+    m_iso = re.match(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:[T\s].*)?$", s)
     if m_iso:
         y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
         if 1 <= mo <= 12 and 1 <= d <= 31:
@@ -921,7 +925,8 @@ def search_amd_direct_updates(
             elif gpu.is_inbox or gpu.driver_date == "2006-06-21" or not gpu.driver_date:
                 is_newer = bool(new_ver)
             else:
-                is_newer = bool(new_ver) and (not rel_date or rel_date > gpu.driver_date)
+                rel_ok = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", rel_date))
+                is_newer = bool(new_ver) and (not rel_ok or rel_date > gpu.driver_date)
             if is_newer:
                 candidates.append(
                     UpdateCandidate(
@@ -1223,7 +1228,10 @@ def search_intel_direct_updates(
             continue
 
         dl_url = str(file_obj.get("Url") or "").strip()
-        size_b = int(file_obj.get("Size") or 0)
+        try:
+            size_b = int(file_obj.get("Size") or 0)
+        except (ValueError, TypeError):
+            size_b = 0
         sha1_hex = str(file_obj.get("Hash") or "").strip().lower()
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha1_hex):
             sha1_hex = ""
@@ -1346,11 +1354,18 @@ def download_vendor_driver_package(
     if not is_official_vendor_url(target_url, vendor):
         raise ValueError(f"Sicherheitsblock: Download-URL gehört nicht zu {vendor or 'NVIDIA/AMD/Intel'}: {target_url}")
 
-    safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", candidate.update_id or "vendor")
+    raw_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", candidate.update_id or "vendor")
+    if len(raw_uid) > 48:
+        uid_hash = hashlib.sha256(raw_uid.encode("utf-8")).hexdigest()[:8]
+        safe_uid = f"{raw_uid[:48]}_{uid_hash}"
+    else:
+        safe_uid = raw_uid
     stage_dir = get_staging_dir() / f"vendor_{safe_uid}"
     stage_dir.mkdir(parents=True, exist_ok=True)
     raw_fname = Path(urllib.parse.urlparse(target_url).path).name
     fname = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_fname) if raw_fname else f"{safe_uid}.exe"
+    if fname in ("", ".", ".."):
+        fname = f"{safe_uid}.exe"
     dest = stage_dir / fname
     part_path = stage_dir / f"{fname}.part"
 
@@ -1442,31 +1457,28 @@ def download_vendor_driver_package(
                 )
 
             _emit(time.perf_counter(), force=True, completed=True)
+
+        exp_hash = (candidate.expected_sha1 or "").strip().lower()
+        if exp_hash:
+            algo_name = "SHA-256" if len(exp_hash) == 64 else "SHA-1"
+            h = hashlib.sha256() if len(exp_hash) == 64 else hashlib.sha1()
+            with open(part_path, "rb") as chk_f:
+                while True:
+                    blk = chk_f.read(262144)
+                    if not blk:
+                        break
+                    h.update(blk)
+            actual_hash = h.hexdigest().lower()
+            if not hmac.compare_digest(actual_hash, exp_hash):
+                raise RuntimeError(
+                    f"Integritätsblock: {algo_name} von '{dest.name}' ({actual_hash[:12]}...) "
+                    f"stimmt nicht mit offiziellem Hersteller-Manifest ({exp_hash[:12]}...) überein!"
+                )
+
         os.replace(part_path, dest)
     except Exception:
         part_path.unlink(missing_ok=True)
         raise
-
-    exp_hash = (candidate.expected_sha1 or "").strip().lower()
-    if exp_hash:
-        algo_name = "SHA-256" if len(exp_hash) == 64 else "SHA-1"
-        h = hashlib.sha256() if len(exp_hash) == 64 else hashlib.sha1()
-        with open(dest, "rb") as chk_f:
-            while True:
-                blk = chk_f.read(262144)
-                if not blk:
-                    break
-                h.update(blk)
-        actual_hash = h.hexdigest().lower()
-        if actual_hash != exp_hash:
-            try:
-                dest.unlink()
-            except Exception:
-                pass
-            raise RuntimeError(
-                f"Integritätsblock: {algo_name} von '{dest.name}' ({actual_hash[:12]}...) "
-                f"stimmt nicht mit offiziellem Hersteller-Manifest ({exp_hash[:12]}...) überein!"
-            )
 
     return dest
 
@@ -1486,21 +1498,31 @@ def verify_vendor_installer_exe(exe_path: str | Path, expected_vendor: str) -> t
         return False, f"BLOCKIERT: Digitale Signatur ungültig ({sig.winverify_status_hex} — {sig.status_message})!"
 
     cn_low = (sig.signer_cn or "").strip().lower()
+    nvidia_cns = {"nvidia corporation", "nvidia corp.", "nvidia corp"}
+    amd_cns = {"advanced micro devices, inc.", "advanced micro devices inc.", "advanced micro devices, inc", "amd"}
+    intel_cns = {
+        "intel corporation",
+        "intel(r) corporation",
+        "intel(r) pccg",
+        "intel(r) wireless",
+        "intel corp.",
+        "intel corp",
+    }
     ev = expected_vendor.upper()
     if "NVIDIA" in ev:
-        ok_pub = cn_low.startswith("nvidia")
+        ok_pub = cn_low in nvidia_cns
         expected_label = "NVIDIA Corporation"
     elif "AMD" in ev:
-        ok_pub = cn_low.startswith("advanced micro devices") or cn_low == "amd"
+        ok_pub = cn_low in amd_cns
         expected_label = "Advanced Micro Devices, Inc."
     elif "INTEL" in ev:
-        ok_pub = cn_low.startswith("intel")
+        ok_pub = cn_low in intel_cns
         expected_label = "Intel Corporation"
     else:
         ok_pub = (
-            cn_low.startswith("nvidia")
-            or cn_low.startswith("advanced micro devices")
-            or cn_low.startswith("intel")
+            cn_low in nvidia_cns
+            or cn_low in amd_cns
+            or cn_low in intel_cns
             or sig.is_whql_certified
         )
         expected_label = "NVIDIA / AMD / Intel / Microsoft"

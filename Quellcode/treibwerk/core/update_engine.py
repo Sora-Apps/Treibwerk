@@ -9,10 +9,12 @@ SICHERHEITSGARANTIE:
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import html
 import json
 import os
 import re
+import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -23,7 +25,7 @@ from typing import Callable, Optional
 
 _ORIG_URLOPEN = urllib.request.urlopen
 
-from treibwerk.config import get_staging_dir
+from treibwerk.config import get_staging_dir, is_oem_companion_bloatware_candidate
 from treibwerk.core.preflight_verifier import run_preflight_verification
 from treibwerk.core.scanner import SystemInventory, classify_protection_tier
 from treibwerk.core.vendor_drivers import (
@@ -166,14 +168,42 @@ foreach ($u in $result.Updates) {
                 continue
 
         title = (item.get("title") or "").strip()
+        driver_cls = item.get("driver_class") or (matched_dev.class_name if matched_dev else "")
+        provider_str = item.get("provider") or item.get("manufacturer") or ""
+        model_str = item.get("model") or ""
+        if is_oem_companion_bloatware_candidate(
+            title=title,
+            driver_class=driver_cls,
+            provider=provider_str,
+            manufacturer=item.get("manufacturer") or "",
+            model=model_str,
+            hwid=hwid,
+        ):
+            continue
 
         # Versionsnummer oft im WUA-Titel wie "... - 32.0.16.2140" oder 3-teilig
         m_ver = re.search(r"(\d+\.\d+\.\d+(?:\.\d+)?)", title)
         new_ver = m_ver.group(1) if m_ver else ""
         new_date = item.get("ver_date") or ""
 
-        if matched_dev is not None and not is_candidate_newer_for_device(matched_dev, new_ver, new_date):
-            continue
+        if matched_dev is not None:
+            cmp_dev = matched_dev
+            if (matched_dev.class_name or "").strip().lower() == "printer":
+                p_queues = query_active_printer_queues()
+                oem_by_orig = {}
+                for p in (inventory.oem_packages or []) if inventory else []:
+                    if p.original_name:
+                        prev = oem_by_orig.get(p.original_name.lower())
+                        if prev is None or parse_version_tuple(p.driver_version) > parse_version_tuple(prev.driver_version):
+                            oem_by_orig[p.original_name.lower()] = p
+                cmp_dev, _ = _effective_printer_device_for_compare(
+                    matched_dev,
+                    p_queues,
+                    oem_by_orig,
+                    oem_packages=inventory.oem_packages if inventory else None,
+                )
+            if not is_candidate_newer_for_device(cmp_dev, new_ver, new_date):
+                continue
 
         cand = UpdateCandidate(
             update_id=item.get("update_id") or "",
@@ -290,7 +320,10 @@ def extract_catalog_query_hwids(device: DeviceInfo) -> list[str]:
     if not device.hardware_ids:
         return []
 
-    # Generische Windows-Inbox-USB-Eltern-/Hub-/Storage-Container überspringen (verhindert Doppelangebote & Fehl-Matches)
+    # Generische Windows-Inbox-USB-Eltern-/Hub-/Storage-Container sowie SoftwareComponent-/Extension-Klassen überspringen
+    cls_low = (device.class_name or "").strip().lower()
+    if cls_low in ("softwarecomponent", "extension"):
+        return []
     drv_low = (device.driver_name or "").strip().lower()
     desc_low = (device.description or "").strip().lower()
     if device.is_inbox and (
@@ -303,9 +336,9 @@ def extract_catalog_query_hwids(device: DeviceInfo) -> list[str]:
     skip_prefixes = (
         "ROOT\\",
         "SWD\\",
+        "SWC\\",
         "STORAGE\\",
         "DISPLAY\\",
-        "MONITOR\\",
         "BTH\\MS_",
         "UMB\\",
         "HTREE\\",
@@ -321,11 +354,25 @@ def extract_catalog_query_hwids(device: DeviceInfo) -> list[str]:
         "ACPI\\VEN_",
         "HID\\VID_",
         "BTHENUM\\",
+        "USBPRINT\\",
+        "WSDPRINT\\",
+        "MONITOR\\",
+    )
+
+    _generic_monitor_prefixes = (
+        "MONITOR\\DEFAULT_MONITOR",
+        "MONITOR\\*PNP09FF",
+        "MONITOR\\PNP09FF",
     )
 
     inst_up = (device.instance_id or "").upper()
+    is_printer_cls = cls_low == "printer"
+    is_monitor_cls = cls_low == "monitor"
     if any(inst_up.startswith(sp) for sp in skip_prefixes):
-        return []
+        if not (is_printer_cls and inst_up.startswith("SWD\\PRINTENUM\\")) and not (
+            is_monitor_cls and inst_up.startswith("DISPLAY\\")
+        ):
+            return []
 
     queries: list[str] = []
     seen: set[str] = set()
@@ -335,10 +382,25 @@ def extract_catalog_query_hwids(device: DeviceInfo) -> list[str]:
         hu = h.upper()
         if any(hu.startswith(sp) for sp in skip_prefixes):
             continue
+        if any(hu.startswith(gp) for gp in _generic_monitor_prefixes):
+            continue
         if not any(hu.startswith(vp) for vp in valid_prefixes):
             continue
         # Generische Klassen-IDs (z.B. PCI\VEN_1022&DEV_14DE&CC_1300) überspringen
         if "&CC_" in hu and "&SUBSYS_" not in hu:
+            continue
+
+        if hu.startswith("WSDPRINT\\"):
+            model_id = h[len("WSDPRINT\\"):].strip()
+            for cand_q in (f"USBPRINT\\{model_id}", model_id):
+                cu = cand_q.upper()
+                if cu and cu not in seen:
+                    seen.add(cu)
+                    queries.append(cand_q)
+                if len(queries) >= 2:
+                    break
+            if len(queries) >= 2:
+                break
             continue
 
         # &REV_xx entfernen, da der MS Update Catalog i.d.R. ohne Revision indiziert
@@ -350,14 +412,20 @@ def extract_catalog_query_hwids(device: DeviceInfo) -> list[str]:
         if len(queries) >= 2:
             break
 
-    # Falls nur eine spezifische SUBSYS-ID gefunden wurde, als Fallback noch VEN+DEV ergänzen
+    # Falls nur eine spezifische SUBSYS-ID oder USBPRINT-ID gefunden wurde, Fallback ergänzen
     # (USB Composite &MI_xx-Interfaces niemals auf die übergeordnete Composite-ID kürzen!)
     if len(queries) == 1:
         q0 = queries[0]
-        base = re.sub(r"&SUBSYS_[^&\\]+", "", q0, flags=re.IGNORECASE).strip("&")
-        if base and base.upper() not in seen and ("&DEV_" in base.upper() or "&PID_" in base.upper()):
-            seen.add(base.upper())
-            queries.append(base)
+        if q0.upper().startswith("USBPRINT\\"):
+            model_only = q0[len("USBPRINT\\"):].strip()
+            if model_only and model_only.upper() not in seen:
+                seen.add(model_only.upper())
+                queries.append(model_only)
+        else:
+            base = re.sub(r"&SUBSYS_[^&\\]+", "", q0, flags=re.IGNORECASE).strip("&")
+            if base and base.upper() not in seen and ("&DEV_" in base.upper() or "&PID_" in base.upper()):
+                seen.add(base.upper())
+                queries.append(base)
 
     return queries[:2]
 
@@ -380,12 +448,13 @@ def is_candidate_newer_for_device(device: DeviceInfo, new_version: str, new_date
 
     is_win_inbox = device.is_inbox or bool(re.match(r"^10\.0\.2\d{4}\.", cur_ver))
     if is_win_inbox:
-        # Windows-Platzhalterdatum 2006-06-21 -> neuerer Hersteller-Treiber (ab 2019) ist ein echtes Update,
+        # Windows-Platzhalterdatum 2006-06-21 -> neuerer Hersteller-Treiber (ab 2019; bei Druckern ab 2012) ist ein echtes Update,
         # aber kein älterer Windows-10-Inbox-Treiber (10.0.19041.x vs 10.0.26100.x)
         if device.driver_date == "2006-06-21":
             if re.match(r"^10\.0\.\d{5}\.", new_ver) and cur_tuple > (0,) and new_tuple <= cur_tuple:
                 return False
-            return bool(new_d and new_d >= date(2019, 1, 1))
+            min_oem_date = date(2012, 1, 1) if (device.class_name or "").strip().lower() in ("printer", "monitor") else date(2019, 1, 1)
+            return bool(new_d and new_d >= min_oem_date)
         # Niemals neueren Windows-11-Inbox-Treiber durch älteren OEM-Treiber downgraden
         if cur_d and new_d and new_d < cur_d:
             return False
@@ -676,6 +745,15 @@ def search_microsoft_catalog_by_hwid(
             continue
         os_score = _catalog_os_score(products, title)
         if os_score < 0:
+            continue
+
+        if is_oem_companion_bloatware_candidate(
+            title=title,
+            driver_class=device.class_name if device else classification,
+            provider=device.driver_provider if device else "",
+            manufacturer=device.manufacturer if device else "",
+            hwid=query,
+        ):
             continue
 
         if not version or version.lower() == "n/a":
@@ -1209,6 +1287,15 @@ def download_and_verify_batch(
         if (p_key and p_key in seen_ready_paths) or (inf_key and inf_key in seen_ready_infs):
             item.ready_to_install = False
             item.error_message = "Duplikat — bereits in dieser Warteschlange enthalten."
+            ext_dir = getattr(item.preflight_report, "extracted_dir", "") if item.preflight_report else ""
+            if ext_dir:
+                try:
+                    ext_p = Path(ext_dir).resolve()
+                    stg_p = get_staging_dir().resolve()
+                    if ext_p.is_dir() and ext_p != stg_p and ext_p.is_relative_to(stg_p):
+                        shutil.rmtree(ext_p, ignore_errors=True)
+                except OSError:
+                    pass
             continue
         if p_key:
             seen_ready_paths.add(p_key)
@@ -1240,6 +1327,117 @@ def download_and_verify_batch(
     return items
 
 
+def query_active_printer_queues() -> dict[str, dict[str, str]]:
+    """Liest aktive Windows-Druckwarteschlangen inkl. aktivem Druckertreiber und INF-Pfad aus."""
+    script = r"""
+$drivers = @{}
+try {
+    foreach ($d in (Get-PrinterDriver -ErrorAction SilentlyContinue)) {
+        $ver = ''
+        try {
+            if ($d.DriverVersion -is [uint64] -or $d.DriverVersion -is [int64]) {
+                $b = [BitConverter]::GetBytes([uint64]$d.DriverVersion)
+                $ver = "{0}.{1}.{2}.{3}" -f [BitConverter]::ToUInt16($b,6), [BitConverter]::ToUInt16($b,4), [BitConverter]::ToUInt16($b,2), [BitConverter]::ToUInt16($b,0)
+            } elseif ($d.DriverVersion) {
+                $ver = [string]$d.DriverVersion
+            }
+        } catch {}
+        $drivers[[string]$d.Name] = @{
+            inf_path = [string]$d.InfPath
+            driver_version = $ver
+        }
+    }
+} catch {}
+$out = @{}
+try {
+    foreach ($p in (Get-Printer -ErrorAction SilentlyContinue)) {
+        $port = ([string]$p.PortName).Trim()
+        $qName = ([string]$p.Name).Trim()
+        $drvName = [string]$p.DriverName
+        $dInfo = $drivers[$drvName]
+        $infPath = if ($dInfo) { [string]$dInfo.inf_path } else { '' }
+        $drvVer = if ($dInfo) { [string]$dInfo.driver_version } else { '' }
+        $entry = @{
+            queue_name = $qName
+            driver_name = $drvName
+            inf_path = $infPath
+            inf_name = $(if ($infPath) { [System.IO.Path]::GetFileName($infPath) } else { '' })
+            driver_version = $drvVer
+        }
+        if ($port) { $out[$port.ToUpperInvariant()] = $entry }
+        if ($qName) { $out["NAME:" + $qName.ToUpperInvariant()] = $entry }
+    }
+} catch {}
+$out | ConvertTo-Json -Depth 3
+"""
+    rc, data, _err = run_powershell_json(script, timeout=20)
+    if rc != 0 or not isinstance(data, dict):
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    for k, v in data.items():
+        if isinstance(v, dict):
+            result[str(k).upper()] = {str(ik): str(iv or "") for ik, iv in v.items()}
+    return result
+
+
+def _effective_printer_device_for_compare(
+    dev: DeviceInfo,
+    printer_queues: dict[str, dict[str, str]],
+    oem_by_orig: dict[str, object],
+    oem_packages: Optional[list] = None,
+) -> tuple[DeviceInfo, str]:
+    """Ermittelt für Printer-Geräte die echte aktive Spooler-Treiberversion & den Warteschlangen-Namen."""
+    if (dev.class_name or "").strip().lower() != "printer" or not printer_queues:
+        return dev, dev.description
+
+    inst = (dev.instance_id or "").strip()
+    port_key = ""
+    if inst.upper().startswith("SWD\\PRINTENUM\\"):
+        port_key = inst[len("SWD\\PRINTENUM\\"):].strip().upper()
+    q_info = printer_queues.get(port_key) if port_key else None
+    if not q_info and dev.description:
+        q_info = printer_queues.get("NAME:" + dev.description.strip().upper())
+    if not q_info:
+        return dev, dev.description
+
+    q_name = (q_info.get("queue_name") or "").strip()
+    drv_name = (q_info.get("driver_name") or "").strip()
+    inf_path_l = (q_info.get("inf_path") or "").strip().lower()
+    inf_name = (q_info.get("inf_name") or "").strip().lower()
+    is_generic = (
+        not drv_name
+        or "ipp class driver" in drv_name.lower()
+        or "point and print" in drv_name.lower()
+        or "print to pdf" in drv_name.lower()
+        or "generic" in drv_name.lower()
+    )
+    if is_generic:
+        disp = f"{q_name} (ersetzt {drv_name})" if (q_name and drv_name) else (q_name or dev.description)
+        return dev, disp
+
+    eff = copy.copy(dev)
+    eff.is_inbox = False
+    pkg = None
+    if inf_path_l and oem_packages:
+        pkg = next(
+            (p for p in oem_packages if (getattr(p, "store_inf_path", "") or "").strip().lower() == inf_path_l),
+            None,
+        )
+    if pkg is None and inf_name:
+        pkg = oem_by_orig.get(inf_name)
+    if pkg is not None:
+        if getattr(pkg, "driver_version", ""):
+            eff.driver_version = pkg.driver_version
+        if getattr(pkg, "driver_date", ""):
+            eff.driver_date = pkg.driver_date
+    else:
+        raw_ver = (q_info.get("driver_version") or "").strip()
+        if raw_ver:
+            eff.driver_version = raw_ver
+        eff.driver_date = ""
+    return eff, (q_name or drv_name or dev.description)
+
+
 def search_all_devices_catalog_updates(
     inventory: SystemInventory,
     *,
@@ -1257,6 +1455,8 @@ def search_all_devices_catalog_updates(
         "MEDIA": 4,
         "Camera": 5,
         "Biometric": 6,
+        "Printer": 6,
+        "Monitor": 6,
         "SCSIAdapter": 7,
         "DiskDrive": 8,
         "USB": 9,
@@ -1338,6 +1538,16 @@ def search_all_devices_catalog_updates(
             if progress_cb:
                 progress_cb(f"Prüfe WHQL-Katalog ({done_q}/{total_q}): {q_str}...")
 
+    has_printer = any((d.class_name or "").strip().lower() == "printer" for d, _ in devices_with_queries)
+    printer_queues = query_active_printer_queues() if has_printer else {}
+    oem_by_orig: dict[str, object] = {}
+    for p in (inventory.oem_packages or []):
+        if p.original_name:
+            k_orig = p.original_name.lower()
+            prev_p = oem_by_orig.get(k_orig)
+            if prev_p is None or parse_version_tuple(p.driver_version) > parse_version_tuple(prev_p.driver_version):
+                oem_by_orig[k_orig] = p
+
     # Fallback auf sekundäre HWID (ohne SUBSYS/MI), falls primäre keinen neueren Treffer lieferte
     secondary_needed = list(
         dict.fromkeys(
@@ -1345,7 +1555,13 @@ def search_all_devices_catalog_updates(
             for dev, qs in devices_with_queries
             if len(qs) > 1
             and not any(
-                is_candidate_newer_for_device(dev, c.new_version, c.new_date)
+                is_candidate_newer_for_device(
+                    _effective_printer_device_for_compare(
+                        dev, printer_queues, oem_by_orig, oem_packages=inventory.oem_packages
+                    )[0],
+                    c.new_version,
+                    c.new_date,
+                )
                 for c in (query_cache.get(qs[0]) or [])
             )
         )
@@ -1373,9 +1589,12 @@ def search_all_devices_catalog_updates(
         if not combined_pool:
             continue
 
+        cmp_dev, display_dev_name = _effective_printer_device_for_compare(
+            dev, printer_queues, oem_by_orig, oem_packages=inventory.oem_packages
+        )
         newer_matches = [
             (q_used, c) for q_used, c in combined_pool
-            if is_candidate_newer_for_device(dev, c.new_version, c.new_date)
+            if is_candidate_newer_for_device(cmp_dev, c.new_version, c.new_date)
         ]
         if not newer_matches:
             continue
@@ -1399,13 +1618,13 @@ def search_all_devices_catalog_updates(
                 update_id=best.update_id,
                 title=best.title,
                 source="Microsoft WHQL-Katalog",
-                device_name=dev.description,
+                device_name=display_dev_name,
                 device_instance_id=dev.instance_id,
                 matched_hwid=used_q,
                 driver_class=dev.class_name or best.driver_class,
                 provider=dev.driver_provider or best.provider,
-                current_version=dev.driver_version,
-                current_date=dev.driver_date,
+                current_version=cmp_dev.driver_version,
+                current_date=cmp_dev.driver_date,
                 new_version=best.new_version,
                 new_date=best.new_date,
                 size_bytes=best.size_bytes,
