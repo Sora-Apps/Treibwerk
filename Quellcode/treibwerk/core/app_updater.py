@@ -96,10 +96,14 @@ class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
         super().__init__()
         self.allowed_hosts = allowed_hosts
         self.last_redirect_url: str = ""
+        self.redirect_urls: list[str] = []
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         validate_https_url(newurl, self.allowed_hosts)
-        self.last_redirect_url = str(newurl or "")
+        clean_new = str(newurl or "")
+        self.last_redirect_url = clean_new
+        if clean_new and clean_new not in self.redirect_urls:
+            self.redirect_urls.append(clean_new)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -111,30 +115,40 @@ def _open_safe_https(
 ):
     validated = validate_https_url(url, allowed_hosts)
 
-    def _attempt():
-        redir = _SafeGitHubRedirectHandler(allowed_hosts)
+    synced_hosts: set[str] = set()
+    max_attempts = 4
+    resp = None
+
+    for attempt in range(max_attempts):
+        redir_handler = _SafeGitHubRedirectHandler(allowed_hosts)
         opener = urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=create_windows_ssl_context()),
-            redir,
+            redir_handler,
         )
         req = urllib.request.Request(validated, headers=headers)
-        return opener.open(req, timeout=timeout), redir
+        try:
+            resp = opener.open(req, timeout=timeout)
+            break
+        except Exception as exc:
+            if not is_ssl_cert_verify_error(exc) or attempt >= max_attempts - 1:
+                raise
+            hosts_to_sync: list[str] = []
+            for cand_url in (validated, *redir_handler.redirect_urls):
+                h = (urllib.parse.urlsplit(cand_url).hostname or "").strip().lower() if cand_url else ""
+                if h and h not in synced_hosts and h not in hosts_to_sync:
+                    hosts_to_sync.append(h)
+            if not hosts_to_sync:
+                raise
+            synced_any = False
+            for h in hosts_to_sync:
+                synced_hosts.add(h)
+                if sync_windows_root_ca_for_host(h):
+                    synced_any = True
+            if not synced_any:
+                raise
 
-    redir_handler = _SafeGitHubRedirectHandler(allowed_hosts)
-    try:
-        resp, redir_handler = _attempt()
-    except Exception as exc:
-        if not is_ssl_cert_verify_error(exc):
-            raise
-        hosts_to_sync: list[str] = []
-        for cand_url in (validated, redir_handler.last_redirect_url):
-            h = (urllib.parse.urlsplit(cand_url).hostname or "").strip() if cand_url else ""
-            if h and h not in hosts_to_sync:
-                hosts_to_sync.append(h)
-        synced = any(sync_windows_root_ca_for_host(h) for h in hosts_to_sync)
-        if not synced:
-            raise
-        resp, _ = _attempt()
+    if resp is None:
+        raise RuntimeError("HTTPS-Verbindung konnte nicht hergestellt werden.")
 
     try:
         final_url = getattr(resp, "geturl", lambda: validated)()

@@ -514,6 +514,96 @@ class TestAppUpdater(unittest.TestCase):
             with self.assertRaises(urllib.error.URLError):
                 _open_safe_https(api_url, ALLOWED_GITHUB_API_HOSTS, {"User-Agent": "Test"})
 
+    def test_open_safe_https_syncs_redirect_target_host_root_ca(self) -> None:
+        import ssl
+        import urllib.error
+        from treibwerk.core.app_updater import _open_safe_https
+
+        start_url = "https://github.com/Sora-Apps/Treibwerk/releases/download/v1.5.2/Treibwerk-Setup.exe.sha256"
+        redirect_url = "https://release-assets.githubusercontent.com/github-production-release-asset/1/Treibwerk-Setup.exe.sha256"
+        url_err = urllib.error.URLError(
+            ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
+        )
+
+        # Fall 1: 302-Redirect schlägt beim Zielhost (release-assets.githubusercontent.com) per SSL fehl
+        state = {"attempt": 0}
+
+        def _make_opener_case1(*handlers):
+            redir = handlers[1]
+
+            class _Opener:
+                def open(self, req, timeout=15.0):
+                    state["attempt"] += 1
+                    if state["attempt"] == 1:
+                        redir.redirect_request(req, None, 302, "Found", {}, redirect_url)
+                        raise url_err
+                    return _FakeResponse(b"abc  Treibwerk-Setup.exe\n", redirect_url)
+
+            return _Opener()
+
+        with (
+            patch("urllib.request.build_opener", side_effect=_make_opener_case1),
+            patch("treibwerk.core.app_updater.sync_windows_root_ca_for_host", return_value=True) as mock_sync,
+        ):
+            with _open_safe_https(start_url, ALLOWED_GITHUB_DOWNLOAD_HOSTS, {"User-Agent": "Test"}) as resp:
+                self.assertEqual(resp.read(), b"abc  Treibwerk-Setup.exe\n")
+            self.assertEqual(state["attempt"], 2)
+            synced_order = [c.args[0] for c in mock_sync.call_args_list]
+            self.assertIn("github.com", synced_order)
+            self.assertIn("release-assets.githubusercontent.com", synced_order)
+
+        # Fall 2: 2-Hop fehlende Root-CAs (Versuch 1 scheitert auf github.com, Versuch 2 nach Redirect auf release-assets)
+        state["attempt"] = 0
+
+        def _make_opener_case2(*handlers):
+            redir = handlers[1]
+
+            class _Opener:
+                def open(self, req, timeout=15.0):
+                    state["attempt"] += 1
+                    if state["attempt"] == 1:
+                        raise url_err
+                    if state["attempt"] == 2:
+                        redir.redirect_request(req, None, 302, "Found", {}, redirect_url)
+                        raise url_err
+                    return _FakeResponse(b"ok-2hop", redirect_url)
+
+            return _Opener()
+
+        with (
+            patch("urllib.request.build_opener", side_effect=_make_opener_case2),
+            patch("treibwerk.core.app_updater.sync_windows_root_ca_for_host", return_value=True) as mock_sync,
+        ):
+            with _open_safe_https(start_url, ALLOWED_GITHUB_DOWNLOAD_HOSTS, {"User-Agent": "Test"}) as resp:
+                self.assertEqual(resp.read(), b"ok-2hop")
+            self.assertEqual(state["attempt"], 3)
+            self.assertEqual(
+                [c.args[0] for c in mock_sync.call_args_list],
+                ["github.com", "release-assets.githubusercontent.com"],
+            )
+
+        # Fall 3: Fail-Closed wenn SSL auch nach Synchronisation beider Hosts fehlschlägt (keine Endlosschleife)
+        state["attempt"] = 0
+
+        def _make_opener_case3(*handlers):
+            redir = handlers[1]
+
+            class _Opener:
+                def open(self, req, timeout=15.0):
+                    state["attempt"] += 1
+                    redir.redirect_request(req, None, 302, "Found", {}, redirect_url)
+                    raise url_err
+
+            return _Opener()
+
+        with (
+            patch("urllib.request.build_opener", side_effect=_make_opener_case3),
+            patch("treibwerk.core.app_updater.sync_windows_root_ca_for_host", return_value=True),
+        ):
+            with self.assertRaises(urllib.error.URLError):
+                _open_safe_https(start_url, ALLOWED_GITHUB_DOWNLOAD_HOSTS, {"User-Agent": "Test"})
+            self.assertEqual(state["attempt"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

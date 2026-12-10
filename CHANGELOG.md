@@ -2,6 +2,11 @@
 
 Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/lang/de/) dokumentiert.
 
+## [1.5.3] - 2026-12-10
+
+### Behoben
+- **In-App-Updater SSL-Fehler nach GitHub-Weiterleitung (`release-assets.githubusercontent.com`) behoben:** Beim Herunterladen von `Treibwerk-Setup.exe.sha256` / `Treibwerk-Setup.exe` leitet `github.com` (Sectigo) per `302 Redirect` auf `release-assets.githubusercontent.com` (Let’s Encrypt / `ISRG Root X1`) weiter. In `_open_safe_https` (`app_updater.py`) ging die erfasste Weiterleitungs-URL bei einem SSL-Fehler verloren, sodass der Windows-Stammzertifikatsabgleich nur für `github.com` und nicht für den Download-Host ausgelöst wurde. Alle Weiterleitungsziele werden nun zuverlässig erfasst und über mehrere Redirect-Hops hinweg synchronisiert (inkl. neuer Regressionstests).
+
 ## [1.5.2] - 2026-12-10
 
 ### Behoben
