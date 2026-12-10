@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from PyQt6 import sip
 from PyQt6.QtCore import QRect, QSize, Qt, QTimer
 from PyQt6.QtGui import QCloseEvent, QShowEvent
 from PyQt6.QtWidgets import (
@@ -555,6 +556,15 @@ class MainWindow(QMainWindow):
         self._scan_cancelled = True
         self._scan_token += 1
         for w in list(self._workers):
+            try:
+                if sip.isdeleted(w):
+                    if w in self._workers:
+                        self._workers.remove(w)
+                    continue
+            except RuntimeError:
+                if w in self._workers:
+                    self._workers.remove(w)
+                continue
             for sig_name in ("finished_ok", "failed", "progress", "transfer", "finished"):
                 try:
                     getattr(w, sig_name).disconnect()
@@ -564,19 +574,26 @@ class MainWindow(QMainWindow):
                 w.blockSignals(True)
             except Exception:
                 pass
-            if w.isRunning():
-                w.wait(3000)
-            if w.isRunning():
+            try:
+                if w.isRunning():
+                    w.wait(3000)
+                still_running = w.isRunning()
+            except RuntimeError:
+                still_running = False
+            if still_running:
                 # Verhindert Qt-Abbruch (~QThread bei laufendem Thread) beim Schließen
                 _ORPHAN_WORKERS.append(w)
                 try:
                     w.setParent(None)
                 except Exception:
                     pass
-                w.blockSignals(False)
-                w.finished.connect(
-                    lambda wk=w: _ORPHAN_WORKERS.remove(wk) if wk in _ORPHAN_WORKERS else None
-                )
+                try:
+                    w.blockSignals(False)
+                    w.finished.connect(
+                        lambda wk=w: _ORPHAN_WORKERS.remove(wk) if wk in _ORPHAN_WORKERS else None
+                    )
+                except RuntimeError:
+                    pass
             if w in self._workers:
                 self._workers.remove(w)
 
@@ -654,7 +671,11 @@ class MainWindow(QMainWindow):
                 self._workers.remove(w)
             if not self._closing and not self._workers:
                 self.progress_bar.setVisible(False)
-            w.deleteLater()
+            try:
+                if not sip.isdeleted(w):
+                    w.deleteLater()
+            except RuntimeError:
+                pass
 
         def _ok(res: Any) -> None:
             if self._closing:

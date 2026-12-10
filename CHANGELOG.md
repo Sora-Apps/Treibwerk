@@ -2,6 +2,12 @@
 
 Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/lang/de/) dokumentiert.
 
+## [1.5.1] - 2026-12-10
+
+### Behoben
+- **Absturz im App-Updater (`BackgroundWorker` deleted) behoben:** `SettingsDialog` bereinigt abgeschlossene und fehlgeschlagene Update-Worker nun sauber (`self._update_worker = None` inkl. `sip.isdeleted`-Schutz), sodass wiederholtes Klicken auf *„Nach Updates suchen“* oder das Schließen der Einstellungen nach einem Fehler keinen `RuntimeError` mehr auslöst.
+- **Windows-11-SSL-Stammzertifikate (`AuthRoot` & Auto-Sync):** `win_ssl.py` lädt zusätzlich den Windows-`AuthRoot`-Zertifikatsspeicher und stößt bei fehlenden Stammzertifikaten auf frisch installierten Windows-11-Systemen (z. B. Sectigo für `api.github.com`) automatisch den nativen Windows-WinHTTP-Zertifikatsabgleich an — bei weiterhin strikter TLS-Prüfung.
+
 ## [1.5.0] - 2026-12-10
 
 ### Neu

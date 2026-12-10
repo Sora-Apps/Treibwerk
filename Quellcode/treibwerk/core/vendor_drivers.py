@@ -46,6 +46,7 @@ from treibwerk.models import (
     format_speed_de,
 )
 from treibwerk.utils.inf_parser import parse_version_tuple
+from treibwerk.utils.win_ssl import create_windows_ssl_context
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1550,7 +1551,10 @@ def download_vendor_driver_package(
 
     req = urllib.request.Request(target_url, headers=headers)
     if urllib.request.urlopen is _ORIG_URLOPEN:
-        opener = urllib.request.build_opener(_SafeVendorRedirectHandler(vendor))
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=create_windows_ssl_context()),
+            _SafeVendorRedirectHandler(vendor),
+        )
         ctx_mgr = opener.open(req, timeout=300)
     else:
         ctx_mgr = urllib.request.urlopen(req, timeout=300)

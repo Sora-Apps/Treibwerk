@@ -32,6 +32,11 @@ from treibwerk.core.installer import (
     get_existing_installation,
 )
 from treibwerk.models import TransferProgress, format_bytes_de, format_date_de, format_eta_de, format_speed_de
+from treibwerk.utils.win_ssl import (
+    create_windows_ssl_context,
+    is_ssl_cert_verify_error,
+    sync_windows_root_ca_for_host,
+)
 
 ALLOWED_GITHUB_API_HOSTS = ("api.github.com",)
 ALLOWED_GITHUB_DOWNLOAD_HOSTS = (
@@ -90,9 +95,11 @@ class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(self, allowed_hosts: tuple[str, ...]) -> None:
         super().__init__()
         self.allowed_hosts = allowed_hosts
+        self.last_redirect_url: str = ""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         validate_https_url(newurl, self.allowed_hosts)
+        self.last_redirect_url = str(newurl or "")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -103,9 +110,32 @@ def _open_safe_https(
     timeout: float = 15.0,
 ):
     validated = validate_https_url(url, allowed_hosts)
-    opener = urllib.request.build_opener(_SafeGitHubRedirectHandler(allowed_hosts))
-    req = urllib.request.Request(validated, headers=headers)
-    resp = opener.open(req, timeout=timeout)
+
+    def _attempt():
+        redir = _SafeGitHubRedirectHandler(allowed_hosts)
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=create_windows_ssl_context()),
+            redir,
+        )
+        req = urllib.request.Request(validated, headers=headers)
+        return opener.open(req, timeout=timeout), redir
+
+    redir_handler = _SafeGitHubRedirectHandler(allowed_hosts)
+    try:
+        resp, redir_handler = _attempt()
+    except Exception as exc:
+        if not is_ssl_cert_verify_error(exc):
+            raise
+        hosts_to_sync: list[str] = []
+        for cand_url in (validated, redir_handler.last_redirect_url):
+            h = (urllib.parse.urlsplit(cand_url).hostname or "").strip() if cand_url else ""
+            if h and h not in hosts_to_sync:
+                hosts_to_sync.append(h)
+        synced = any(sync_windows_root_ca_for_host(h) for h in hosts_to_sync)
+        if not synced:
+            raise
+        resp, _ = _attempt()
+
     try:
         final_url = getattr(resp, "geturl", lambda: validated)()
         validate_https_url(final_url, allowed_hosts)
@@ -382,6 +412,11 @@ def check_for_app_update(
     except urllib.error.HTTPError as exc:
         raise RuntimeError(_translate_http_error(exc, repo)) from exc
     except urllib.error.URLError as exc:
+        if is_ssl_cert_verify_error(exc):
+            raise RuntimeError(
+                "SSL-Zertifikatsprüfung fehlgeschlagen — bitte Systemuhr/Datum prüfen oder über "
+                f"„GitHub Releases“ manuell laden ({exc.reason})."
+            ) from exc
         raise RuntimeError(f"Verbindung zu GitHub fehlgeschlagen: {exc.reason}") from exc
 
     try:
@@ -489,6 +524,11 @@ def download_and_verify_app_update(
     except urllib.error.HTTPError as exc:
         raise RuntimeError(_translate_http_error(exc, release.repo)) from exc
     except urllib.error.URLError as exc:
+        if is_ssl_cert_verify_error(exc):
+            raise RuntimeError(
+                "SSL-Zertifikatsprüfung für SHA-256 fehlgeschlagen — bitte Systemuhr prüfen oder über "
+                f"„GitHub Releases“ manuell laden ({exc.reason})."
+            ) from exc
         raise RuntimeError(f"Download der SHA-256-Datei fehlgeschlagen: {exc.reason}") from exc
 
     if len(sha_raw) > MAX_SHA256_FILE_BYTES:

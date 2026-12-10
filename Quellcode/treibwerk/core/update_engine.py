@@ -44,6 +44,7 @@ from treibwerk.models import (
 )
 from treibwerk.utils.inf_parser import parse_version_tuple
 from treibwerk.utils.win_process import run_powershell_json
+from treibwerk.utils.win_ssl import create_windows_ssl_context
 
 
 CATALOG_SEARCH_URL = "https://www.catalog.update.microsoft.com/Search.aspx"
@@ -887,7 +888,10 @@ def download_catalog_package(
 
     req = urllib.request.Request(target_url, headers={"User-Agent": USER_AGENT})
     if urllib.request.urlopen is _ORIG_URLOPEN:
-        opener = urllib.request.build_opener(_SafeCatalogRedirectHandler())
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=create_windows_ssl_context()),
+            _SafeCatalogRedirectHandler(),
+        )
         ctx_mgr = opener.open(req, timeout=180)
     else:
         ctx_mgr = urllib.request.urlopen(req, timeout=180)

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+from PyQt6 import sip
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QCloseEvent, QDesktopServices
 from PyQt6.QtWidgets import (
@@ -438,8 +439,30 @@ class SettingsDialog(QDialog):
         lay.addWidget(self.txt_release_notes, 1)
         return w
 
+    def _is_update_worker_running(self) -> bool:
+        w = self._update_worker
+        if w is None:
+            return False
+        try:
+            if sip.isdeleted(w):
+                self._update_worker = None
+                return False
+            return bool(w.isRunning())
+        except RuntimeError:
+            self._update_worker = None
+            return False
+
+    def _cleanup_update_worker(self, wk: BackgroundWorker) -> None:
+        if self._update_worker is wk:
+            self._update_worker = None
+        try:
+            if not sip.isdeleted(wk):
+                wk.deleteLater()
+        except RuntimeError:
+            pass
+
     def _start_app_update_check(self) -> None:
-        if self._update_worker is not None and self._update_worker.isRunning():
+        if self._is_update_worker_running():
             return
         self._latest_release = None
         self.btn_check_app_update.setEnabled(False)
@@ -454,7 +477,7 @@ class SettingsDialog(QDialog):
         worker.progress.connect(self.lbl_update_status.setText)
         worker.finished_ok.connect(self._on_app_update_checked)
         worker.failed.connect(self._on_app_update_check_failed)
-        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda wk=worker: self._cleanup_update_worker(wk))
         worker.start()
 
     def _on_app_update_checked(self, info: AppReleaseInfo) -> None:
@@ -492,7 +515,7 @@ class SettingsDialog(QDialog):
     def _start_app_update_install(self) -> None:
         if self._latest_release is None or not self._latest_release.is_update_available:
             return
-        if self._update_worker is not None and self._update_worker.isRunning():
+        if self._is_update_worker_running():
             return
         parent_win = self.parent()
         if parent_win is not None and (
@@ -527,6 +550,7 @@ class SettingsDialog(QDialog):
         worker.progress.connect(self.lbl_update_status.setText)
         worker.finished_ok.connect(self._on_app_update_downloaded)
         worker.failed.connect(self._on_app_update_download_failed)
+        worker.finished.connect(lambda wk=worker: self._cleanup_update_worker(wk))
         worker.start()
 
     def _on_app_update_transfer(self, tp: TransferProgress) -> None:
@@ -601,26 +625,45 @@ class SettingsDialog(QDialog):
     def _stop_update_worker(self) -> None:
         self._update_cancel_flag[0] = True
         w = self._update_worker
+        self._update_worker = None
         if w is None:
+            return
+        try:
+            if sip.isdeleted(w):
+                return
+        except RuntimeError:
             return
         for sig_name in ("finished_ok", "failed", "progress", "transfer"):
             try:
                 getattr(w, sig_name).disconnect()
             except Exception:
                 pass
-        if w.isRunning():
-            w.wait(1500)
-        if w.isRunning():
+        try:
+            running = w.isRunning()
+            if running:
+                w.wait(1500)
+                running = w.isRunning()
+        except RuntimeError:
+            return
+        if running:
             _ORPHAN_UPDATE_WORKERS.append(w)
             try:
                 w.setParent(None)
             except Exception:
                 pass
-            w.finished.connect(
-                lambda wk=w: _ORPHAN_UPDATE_WORKERS.remove(wk) if wk in _ORPHAN_UPDATE_WORKERS else None
-            )
-            w.finished.connect(w.deleteLater)
-        self._update_worker = None
+            try:
+                w.finished.connect(
+                    lambda wk=w: _ORPHAN_UPDATE_WORKERS.remove(wk) if wk in _ORPHAN_UPDATE_WORKERS else None
+                )
+                w.finished.connect(w.deleteLater)
+            except RuntimeError:
+                pass
+        else:
+            try:
+                if not sip.isdeleted(w):
+                    w.deleteLater()
+            except RuntimeError:
+                pass
 
     def reject(self) -> None:
         self._stop_update_worker()

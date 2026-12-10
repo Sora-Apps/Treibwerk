@@ -429,6 +429,91 @@ class TestAppUpdater(unittest.TestCase):
             finally:
                 dlg.close()
 
+    def test_settings_dialog_worker_cleanup_prevents_deleted_runtime_error(self) -> None:
+        from PyQt6 import sip
+        from PyQt6.QtTest import QTest
+        from treibwerk.ui.workers import BackgroundWorker
+
+        with tempfile.TemporaryDirectory() as td:
+            db = AuditDatabase(Path(td) / "audit.db")
+            dlg = SettingsDialog(db)
+            try:
+                with patch(
+                    "treibwerk.ui.settings_dialog.check_for_app_update",
+                    side_effect=RuntimeError("SSL failed"),
+                ):
+                    dlg._start_app_update_check()
+                    w1 = dlg._update_worker
+                    self.assertIsNotNone(w1)
+                    if w1 is not None:
+                        w1.wait(3000)
+                    QApplication.processEvents()
+                    QTest.qWait(50)
+                    QApplication.processEvents()
+                    self.assertIsNone(dlg._update_worker)
+                    self.assertFalse(dlg._is_update_worker_running())
+
+                    # Selbst wenn eine Referenz auf einen bereits gelöschten Worker zeigt -> kein RuntimeError!
+                    stale = BackgroundWorker(lambda: None, pass_progress=False)
+                    sip.delete(stale)
+                    dlg._update_worker = stale
+                    self.assertFalse(dlg._is_update_worker_running())
+                    dlg._stop_update_worker()
+                    self.assertIsNone(dlg._update_worker)
+
+                    # Erneute Update-Suche + sofortiges Schließen darf nicht abstürzen
+                    dlg._update_worker = stale
+                    dlg._start_app_update_check()
+                    if dlg._update_worker is not None:
+                        dlg._update_worker.wait(3000)
+                    QApplication.processEvents()
+            finally:
+                dlg.reject()
+
+    def test_win_ssl_context_and_open_safe_https_root_sync_retry(self) -> None:
+        import ssl
+        import urllib.error
+        from treibwerk.core.app_updater import _open_safe_https
+        from treibwerk.utils.win_ssl import create_windows_ssl_context, is_ssl_cert_verify_error
+
+        ctx = create_windows_ssl_context()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+        cert_err = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+        url_err = urllib.error.URLError(cert_err)
+        self.assertTrue(is_ssl_cert_verify_error(cert_err))
+        self.assertTrue(is_ssl_cert_verify_error(url_err))
+        self.assertFalse(is_ssl_cert_verify_error(RuntimeError("Timeout")))
+
+        api_url = "https://api.github.com/repos/Sora-Apps/Treibwerk/releases/latest"
+        calls = {"n": 0}
+
+        class _MockOpener:
+            def open(self, _req, timeout=15.0):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise url_err
+                return _FakeResponse(b'{"ok":true}', api_url)
+
+        with (
+            patch("urllib.request.build_opener", return_value=_MockOpener()),
+            patch("treibwerk.core.app_updater.sync_windows_root_ca_for_host", return_value=True) as mock_sync,
+        ):
+            with _open_safe_https(api_url, ALLOWED_GITHUB_API_HOSTS, {"User-Agent": "Test"}) as resp:
+                self.assertEqual(resp.read(), b'{"ok":true}')
+            self.assertEqual(calls["n"], 2)
+            mock_sync.assert_called_once_with("api.github.com")
+
+        # Fail-Closed: wenn Root-CA-Sync False liefert -> URLError wird weitergeworfen
+        calls["n"] = 0
+        with (
+            patch("urllib.request.build_opener", return_value=_MockOpener()),
+            patch("treibwerk.core.app_updater.sync_windows_root_ca_for_host", return_value=False),
+        ):
+            with self.assertRaises(urllib.error.URLError):
+                _open_safe_https(api_url, ALLOWED_GITHUB_API_HOSTS, {"User-Agent": "Test"})
+
 
 if __name__ == "__main__":
     unittest.main()
