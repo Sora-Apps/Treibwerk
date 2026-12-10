@@ -1142,7 +1142,7 @@ class ToolsView(QWidget):
 
             src_item = QTableWidgetItem(mon.profile_source)
             if mon.profile_source == "Treibwerk EDID":
-                src_item.setForeground(QColor(pal["accent_light"]))
+                src_item.setForeground(QColor(pal["accent_hover"]))
             elif mon.profile_source == "OEM / Benutzer":
                 src_item.setForeground(QColor(pal["ok"]))
             else:

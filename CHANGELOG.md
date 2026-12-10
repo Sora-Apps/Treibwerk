@@ -2,6 +2,11 @@
 
 Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/lang/de/) dokumentiert.
 
+## [1.5.2] - 2026-12-10
+
+### Behoben
+- **Absturz nach EDID-Farbprofil-Aktivierung (`KeyError: 'accent_light'`) behoben:** In *Werkzeuge → Anzeige & Farbprofile* (`tools_view.py`) nutzte die Hervorhebung für aktive *Treibwerk EDID*-Farbprofile einen nicht vorhandenen Palettenschlüssel (`accent_light` statt `accent_hover`). Zusätzlich prüft ein automatisierter Test nun alle Farbpaletten-Zugriffe der gesamten UI gegen Hell- und Dunkelmodus.
+
 ## [1.5.1] - 2026-12-10
 
 ### Behoben

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -204,7 +205,7 @@ class MonitorColorProfileTests(unittest.TestCase):
 
         edid = parse_edid_colorimetry(_make_synthetic_edid())
         assert edid is not None
-        mon = MonitorColorInfo(
+        mon_oem = MonitorColorInfo(
             display_name=r"\\.\DISPLAY1",
             monitor_device_name=r"\\.\DISPLAY1\Monitor0",
             device_id=r"MONITOR\MSI3DB8\1",
@@ -218,12 +219,61 @@ class MonitorColorProfileTests(unittest.TestCase):
             use_per_user=False,
             edid=edid,
         )
-        tv.set_monitors_color_info([mon])
-        self.assertEqual(tv.tbl_monitors.rowCount(), 1)
+        mon_edid = MonitorColorInfo(
+            display_name=r"\\.\DISPLAY2",
+            monitor_device_name=r"\\.\DISPLAY2\Monitor0",
+            device_id=r"MONITOR\AUSAA02\1",
+            pnp_id="AUSAA02",
+            friendly_name="ROG XG27AQWMG",
+            resolution="2560 x 1440 @ 240 Hz",
+            is_primary=False,
+            active_profile_name="Treibwerk_AUSAA02_DISPLAY2_EDID.icm",
+            active_profile_path=r"C:\Windows\System32\spool\drivers\color\Treibwerk_AUSAA02_DISPLAY2_EDID.icm",
+            profile_source="Treibwerk EDID",
+            use_per_user=False,
+            edid=edid,
+        )
+        mon_default = MonitorColorInfo(
+            display_name=r"\\.\DISPLAY3",
+            monitor_device_name=r"\\.\DISPLAY3\Monitor0",
+            device_id=r"MONITOR\DEL1234\1",
+            pnp_id="DEL1234",
+            friendly_name="Dell Monitor",
+            resolution="1920 x 1080 @ 60 Hz",
+            is_primary=False,
+            active_profile_name="sRGB Color Space Profile.icm",
+            active_profile_path="",
+            profile_source="Windows Standard (sRGB)",
+            use_per_user=False,
+            edid=None,
+        )
+        monitors = [mon_oem, mon_edid, mon_default]
+        tv.set_monitors_color_info(monitors)
+        self.assertEqual(tv.tbl_monitors.rowCount(), 3)
         self.assertTrue(tv.btn_mon_apply_edid.isEnabled())
         self.assertTrue(tv.btn_mon_reset.isEnabled())
         tv.set_theme_mode("light")
-        self.assertEqual(tv.tbl_monitors.rowCount(), 1)
+        tv.set_monitors_color_info(monitors)
+        self.assertEqual(tv.tbl_monitors.rowCount(), 3)
+
+    def test_all_ui_palette_keys_exist_in_theme_palettes(self) -> None:
+        from treibwerk.ui.theme import THEME_PALETTES
+
+        dark_keys = set(THEME_PALETTES["dark"])
+        light_keys = set(THEME_PALETTES["light"])
+        self.assertEqual(dark_keys, light_keys)
+
+        ui_dir = ROOT / "Quellcode" / "treibwerk" / "ui"
+        pat = re.compile(r"\b(?:pal|p|palette|colors)\[(['\"])([a-zA-Z0-9_]+)\1\]")
+        invalid: list[str] = []
+        for py_file in sorted(ui_dir.rglob("*.py")):
+            text = py_file.read_text(encoding="utf-8")
+            for line_no, line in enumerate(text.splitlines(), 1):
+                for m in pat.finditer(line):
+                    key = m.group(2)
+                    if key not in dark_keys or key not in light_keys:
+                        invalid.append(f"{py_file.relative_to(ROOT)}:{line_no}: {key}")
+        self.assertEqual(invalid, [], f"Ungültige Palettenschlüssel gefunden: {invalid}")
 
 
 if __name__ == "__main__":
