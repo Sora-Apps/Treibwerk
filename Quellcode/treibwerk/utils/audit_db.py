@@ -408,3 +408,63 @@ class AuditDatabase:
                 }
             )
         return out
+
+    def get_applied_monitor_icm_packages(self) -> dict[str, dict[str, object]]:
+        """Gibt alle per Smart-Extract installierten Monitor-Farbprofil-Pakete je PnP-ID zurück."""
+        raw = self.get_setting("applied_monitor_icm_packages", "{}")
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {
+                    str(k).strip().upper(): v
+                    for k, v in data.items()
+                    if str(k).strip() and isinstance(v, dict)
+                }
+        except Exception:
+            pass
+        return {}
+
+    def record_applied_monitor_icm_package(
+        self,
+        pnp_id: str,
+        *,
+        version: str = "",
+        driver_date: str = "",
+        profiles: Optional[list[str]] = None,
+        default_profile: str = "",
+        title: str = "",
+    ) -> None:
+        """Speichert ein per Smart-Extract installiertes WHQL-Monitor-Farbprofil dauerhaft je PnP-ID."""
+        pnp_key = (pnp_id or "").strip().upper()
+        if not pnp_key:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                ("applied_monitor_icm_packages",),
+            ).fetchone()
+            data: dict[str, dict[str, object]] = {}
+            if row:
+                try:
+                    parsed = json.loads(row["value"] or "{}")
+                    if isinstance(parsed, dict):
+                        data = {
+                            str(k).strip().upper(): v
+                            for k, v in parsed.items()
+                            if str(k).strip() and isinstance(v, dict)
+                        }
+                except Exception:
+                    data = {}
+            data[pnp_key] = {
+                "version": str(version or "").strip(),
+                "driver_date": str(driver_date or "").strip(),
+                "profiles": [str(p) for p in (profiles or []) if p],
+                "default_profile": str(default_profile or "").strip(),
+                "title": str(title or "").strip(),
+                "applied_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                ("applied_monitor_icm_packages", json.dumps(data, ensure_ascii=False)),
+            )

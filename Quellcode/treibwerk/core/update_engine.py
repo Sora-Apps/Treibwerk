@@ -1276,6 +1276,7 @@ def download_and_verify_batch(
                     keep_extracted=True,
                     block_downgrade=True,
                     sandbox_root=get_staging_dir(),
+                    target_device_instance_id=item.candidate.device_instance_id,
                 )
                 item.preflight_report = rep
                 item.ready_to_install = bool(rep.whql_passed and rep.overall_safe_to_install)

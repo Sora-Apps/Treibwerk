@@ -37,6 +37,7 @@ from treibwerk.core.amd_adrenalin import (
     is_amd_chipset_candidate,
     is_amd_web_installer,
 )
+from treibwerk.core.monitor_color import extract_monitor_pnp_ids, install_official_monitor_icm_profiles
 from treibwerk.core.nvidia_cleanstall import (
     NvidiaCleanstallOptions,
     apply_nvidia_post_install_tweaks,
@@ -75,6 +76,7 @@ from treibwerk.models import (
     UpdateCandidate,
 )
 from treibwerk.utils.audit_db import AuditDatabase
+from treibwerk.utils.inf_parser import parse_version_tuple
 from treibwerk.utils.win_process import is_admin, run_cmd, run_powershell_json
 
 
@@ -256,6 +258,76 @@ def install_verified_inf_package(
         res.summary = f"INSTALLATION BLOCKIERT: Katalogdatei nicht mehr vorhanden ({cat_p.name})!"
         if audit_db:
             audit_db.log("INSTALL", "Blockiert (TOCTOU Katalog fehlt)", inf_path.name, res.summary, "ERROR")
+        return res
+
+    # --- SMART-EXTRACT: Offizielle WHQL-Monitor-Farbprofile (.icm) ohne OEM-Bloatware ---
+    if report.companion_bloatware_stripped and report.monitor_icm_only_files:
+        icm_paths = [Path(p) for p in report.monitor_icm_only_files]
+        missing_icms = [p.name for p in icm_paths if not p.is_file()]
+        if missing_icms:
+            res.summary = f"INSTALLATION BLOCKIERT: Geprüfte Farbprofil-Datei fehlt ({', '.join(missing_icms)})!"
+            if audit_db:
+                audit_db.log("INSTALL", "Blockiert (TOCTOU ICM fehlt)", inf_path.name, res.summary, "ERROR")
+            return res
+
+        recheck_icm = verify_driver_package_whql(cat_p, [inf_path, *icm_paths])
+        if not recheck_icm.is_whql_certified:
+            res.summary = f"INSTALLATION BLOCKIERT: Erneute WHQL-Prüfung fehlgeschlagen ({recheck_icm.status_message})"
+            if audit_db:
+                audit_db.log("INSTALL", "Blockiert (TOCTOU WHQL ICM)", inf_path.name, res.summary, "ERROR")
+            return res
+
+        pnp_inputs: list[str] = []
+        for dev in (report.matched_devices or []):
+            if dev.instance_id:
+                pnp_inputs.append(dev.instance_id)
+            pnp_inputs.extend(dev.hardware_ids or [])
+        if report.parsed_inf and report.parsed_inf.hardware_ids:
+            pnp_inputs.extend(report.parsed_inf.hardware_ids)
+        target_pnps = extract_monitor_pnp_ids(pnp_inputs)
+        pref_order = list(report.parsed_inf.icm_profiles) if report.parsed_inf else None
+
+        if progress_cb:
+            progress_cb(f"Aktiviere {len(icm_paths)} offizielle(s) WHQL-Farbprofil(e) ohne Begleitsoftware...")
+        ok_icm, icm_msg, icm_meta = install_official_monitor_icm_profiles(
+            icm_paths,
+            target_pnp_ids=target_pnps or None,
+            preferred_order=pref_order,
+        )
+        if not ok_icm:
+            res.success = False
+            res.summary = f"Monitor-Farbprofil-Aktivierung fehlgeschlagen: {icm_msg}"
+            if audit_db:
+                audit_db.log("INSTALL", "Monitor-Farbprofil fehlgeschlagen", inf_path.name, res.summary, "ERROR")
+            return res
+
+        res.success = True
+        res.needs_reboot = False
+        res.watchdog_recommended = False
+        res.post_install_healthy = True
+        res.summary = icm_msg
+        skipped_str = ", ".join(report.stripped_bloatware_files) if report.stripped_bloatware_files else "Keine"
+        installed_profs = [str(p) for p in (icm_meta.get("installed_profiles") or [])]
+        def_prof = str(icm_meta.get("default_profile") or "")
+        res.details = (
+            f"Smart-Extract aus WHQL-Paket '{inf_path.name}'\n"
+            f"Installierte Profile: {', '.join(installed_profs) or '-'}\n"
+            f"Aktives Standardprofil: {def_prof or '-'}\n"
+            f"Übersprungene Begleitsoftware (nicht installiert): {skipped_str}"
+        )
+        if audit_db is not None:
+            meta_pnps = [str(p) for p in (icm_meta.get("pnp_ids") or []) if p]
+            for pnp in (meta_pnps or sorted(target_pnps)):
+                audit_db.record_applied_monitor_icm_package(
+                    pnp,
+                    version=report.parsed_inf.driver_version if report.parsed_inf else "",
+                    driver_date=report.parsed_inf.driver_date if report.parsed_inf else "",
+                    profiles=installed_profs,
+                    default_profile=def_prof,
+                    title=inf_path.name,
+                )
+            audit_db.log("INSTALL", "Smart-Extract Monitor-Farbprofile installiert", inf_path.name, res.summary, "SUCCESS")
+            audit_db.log("COLOR_PROFILE", "WHQL_SMART_EXTRACT_ICM", ", ".join(meta_pnps or sorted(target_pnps)), res.details, "INFO")
         return res
 
     recheck_files: list[Path] = [inf_path]
@@ -1158,6 +1230,26 @@ def clear_staging_cache(
     return removed_entries, freed_bytes, errors
 
 
+def _batch_install_priority(item: QueuedDriverDownload) -> int:
+    """Ordnet Batch-Updates nach Hardware-Abhängigkeit (Chipsatz -> System -> I/O & Netz -> GPU -> Monitor/Peripherie)."""
+    cand = item.candidate
+    cls = (cand.driver_class or "").strip().lower()
+    if item.is_vendor_exe and (is_amd_chipset_candidate(cand) or cls == "system"):
+        return 0
+    if cls in ("system", "computer", "processor", "securitydevice", "securitydevices", "firmware", "unknown"):
+        return 1
+    if cls in ("scsiadapter", "hdc", "diskdrive", "net", "bluetooth", "usb", "usbdevice", "media", "audioendpoint", "hidclass"):
+        return 2
+    if cls == "display" or "NVIDIA" in (cand.source or "").upper():
+        return 3
+    return 4
+
+
+def sort_batch_install_items(items: list[QueuedDriverDownload]) -> list[QueuedDriverDownload]:
+    """Sortiert geprüfte Batch-Pakete stabil in optimaler Installationsreihenfolge."""
+    return sorted(items, key=_batch_install_priority)
+
+
 def install_downloaded_batch(
     queued_items: list[QueuedDriverDownload],
     system_devices: list[DeviceInfo],
@@ -1202,6 +1294,7 @@ def install_downloaded_batch(
             seen_insts.add(inst_k)
         ready_items.append(it)
 
+    ready_items = sort_batch_install_items(ready_items)
     total = len(ready_items)
     combined = InstallSessionResult(success=False)
 
@@ -1229,6 +1322,7 @@ def install_downloaded_batch(
     installed_count = 0
     failed_count = 0
     logs: list[str] = []
+    chipset_installed_in_batch = False
 
     for idx, item in enumerate(ready_items, start=1):
         name = item.candidate.device_name or item.candidate.title
@@ -1250,7 +1344,43 @@ def install_downloaded_batch(
         if progress_cb:
             progress_cb(f"Installiere ({idx}/{total}): {name}...")
 
-        if item.is_vendor_exe:
+        sub_res: Optional[InstallSessionResult] = None
+        is_smart_icm = bool(item.preflight_report and item.preflight_report.companion_bloatware_stripped)
+        if chipset_installed_in_batch and (not item.is_vendor_exe) and (not is_smart_icm):
+            orig_dev = dev_by_id.get((item.candidate.device_instance_id or "").upper())
+            if orig_dev is not None and orig_dev.instance_id and (
+                orig_dev.problem_code == 28 or not orig_dev.driver_version or orig_dev.is_inbox
+            ):
+                try:
+                    live = query_device_active_driver(orig_dev.instance_id)
+                except Exception:
+                    live = None
+                if (
+                    live
+                    and int(live.get("problem_code", 0) or 0) == 0
+                    and str(live.get("driver_name") or "").lower().startswith("oem")
+                ):
+                    live_ver = str(live.get("driver_version") or "").strip()
+                    cand_ver = (
+                        item.candidate.new_version
+                        or (
+                            item.preflight_report.parsed_inf.driver_version
+                            if (item.preflight_report and item.preflight_report.parsed_inf)
+                            else ""
+                        )
+                    ).strip()
+                    if (not cand_ver) or (live_ver and parse_version_tuple(live_ver) >= parse_version_tuple(cand_ver)):
+                        drv_lbl = str(live.get("original_name") or live.get("driver_name") or "").strip()
+                        sub_res = InstallSessionResult(
+                            success=True,
+                            summary=f"Bereits durch Chipsatz-Update aktualisiert ({drv_lbl} v{live_ver or '-'} aktiv).",
+                        )
+                        if audit_db:
+                            audit_db.log("INSTALL", "Bereits durch Chipsatz versorgt", name, sub_res.summary, "INFO")
+
+        if sub_res is not None:
+            pass
+        elif item.is_vendor_exe:
             item_amd_opts = (
                 amd_options_by_uid.get(item.candidate.update_id, amd_adrenalin_options)
                 if amd_options_by_uid
@@ -1266,6 +1396,11 @@ def install_downloaded_batch(
                 audit_db=audit_db,
                 progress_cb=progress_cb,
             )
+            if sub_res.success and (
+                is_amd_chipset_candidate(item.candidate)
+                or (item.candidate.driver_class or "").strip().lower() == "system"
+            ):
+                chipset_installed_in_batch = True
         elif item.is_wua:
             matched_dev = dev_by_id.get((item.candidate.device_instance_id or "").upper())
             sub_res = install_wua_update(

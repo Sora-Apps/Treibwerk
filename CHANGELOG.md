@@ -2,6 +2,18 @@
 
 Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/lang/de/) dokumentiert.
 
+## [1.5.0] - 2026-12-10
+
+### Neu
+- **Smart-Extract für WHQL-Monitor-Farbprofile (alle Hersteller, ohne Bloatware):** Offizielle Microsoft-WHQL-Monitorpakete (`Class=Monitor`), die neben gültigen `.icm`/`.icc`-Farbprofilen auch Hersteller-Begleitsoftware (`.exe` / `AddSoftware` wie z. B. *DisplayWidget Center*) mitbringen, werden automatisch gefiltert: Treibwerk prüft Signatur & Hashes, installiert ausschließlich die offiziellen Farbprofile über `mscms.dll` (inkl. automatischer P3-/Wide-Gamut- vs. sRGB-Standardwahl nach EDID) und lässt Begleitsoftware komplett außen vor.
+- **Intelligente Batch-Installationsreihenfolge & Post-Chipsatz-Check:** Bei Sammelinstallationen installiert Treibwerk Chipsatz-/Systempakete automatisch vor Netzwerk/USB, Grafikkarten und Peripherie; bereits durch ein Chipsatz-Update versorgte Code-28-Systemgeräte werden live erkannt und sauber übersprungen.
+- **Anti-Endlos-Scan für Smart-Extract-Farbprofile:** Einmal per Smart-Extract installierte Monitor-Farbprofile werden dauerhaft je PnP-ID in `treibwerk_audit.db` gespeichert, sodass dasselbe Monitorpaket nicht endlos erneut angeboten wird (erscheint automatisch wieder bei neuerer Version oder gelöschtem Profil).
+
+### Behoben & Verbessert
+- **AMD-Signaturprüfung (Chipsatz & Adrenalin):** Offizielle AMD-Pakete mit dem Zertifikats-Signaturgeber `Advanced Micro Devices` (ohne `Inc.`) werden nun in `verify_vendor_installer_exe` korrekt akzeptiert, während gefälschte oder fremde Zertifikate weiterhin strikt blockiert bleiben.
+- **Check 9 (Multi-Geräte- & Code-28-Abgleich) + `PCI 1022:14DE`:** Gemeinsame Treiberpakete wie `AMDInterface.inf` werden nicht mehr fälschlich als Downgrade blockiert, wenn das Zielgerät (z. B. Code 28 ohne installierten Treiber) ein echtes Upgrade erhält und lediglich ein weiteres passendes Systemgerät bereits eine neuere Version nutzt; zusätzlich wird `PCI\VEN_1022&DEV_14DE` offline als *AMD PCIe-Systemgerät (AMD Interface / Chipsatz)* erkannt.
+- **Blockier-Gründe direkt sichtbar:** Das rote `BLOCKIERT`-Badge zeigt den konkreten Grund nun direkt im Tooltip, im `•••`-Menü (*„Blockier-Grund anzeigen“*, auch für Hersteller-`.exe`-Pakete), im Sicherheitsprotokoll sowie im Batch-Abschlussdialog an; Smart-Extract-Pakete zeigen das grüne Badge **`Bereit (Nur Farbprofile)`**.
+
 ## [1.4.1] - 2026-12-08
 
 ### Behoben & Verbessert

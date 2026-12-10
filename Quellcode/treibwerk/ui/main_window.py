@@ -76,6 +76,8 @@ from treibwerk.core.monitor_color import (
     MonitorColorInfo,
     apply_edid_profile_for_monitor,
     apply_edid_profiles_for_all_monitors,
+    extract_monitor_pnp_ids,
+    get_windows_color_directory,
     import_color_profile_for_monitor,
     list_connected_monitors_color_info,
     open_windows_color_management,
@@ -93,6 +95,7 @@ from treibwerk.core.update_engine import (
     deduplicate_and_select_newest_candidates,
     download_and_verify_batch,
     is_microsoft_nvidia_or_amd_driver,
+    parse_any_date,
     search_all_devices_catalog_updates,
     search_wua_driver_updates,
 )
@@ -130,13 +133,49 @@ from treibwerk.ui.theme import ElidedLabel, apply_windows_titlebar_theme, build_
 from treibwerk.ui.views.backup_view import BackupView
 from treibwerk.ui.views.cleaner_view import CleanerView
 from treibwerk.ui.views.tools_view import ToolsView
-from treibwerk.ui.views.updates_view import UpdatesView
+from treibwerk.ui.views.updates_view import UpdatesView, describe_queued_block_reason
 from treibwerk.ui.workers import BackgroundWorker
 from treibwerk.utils.audit_db import AuditDatabase
+from treibwerk.utils.inf_parser import parse_version_tuple
 from treibwerk.utils.win_process import is_admin, relaunch_as_admin, run_cmd
 
 
 _ORPHAN_WORKERS: list[BackgroundWorker] = []
+
+
+def is_monitor_candidate_satisfied_by_applied_icm(
+    cand: UpdateCandidate,
+    applied_map: dict[str, dict[str, object]],
+    color_dir: Optional[Path] = None,
+) -> bool:
+    """Prüft, ob ein Monitor-Update bereits durch per Smart-Extract installierte .icm-Profile abgedeckt ist."""
+    if (cand.driver_class or "").strip().lower() != "monitor" or not applied_map:
+        return False
+    pnp_ids = extract_monitor_pnp_ids([cand.device_instance_id, cand.matched_hwid])
+    if not pnp_ids:
+        return False
+    base_dir = color_dir if color_dir is not None else get_windows_color_directory()
+    for pnp in pnp_ids:
+        rec = applied_map.get(pnp)
+        if not isinstance(rec, dict):
+            continue
+        def_prof = str(rec.get("default_profile") or "").strip()
+        if not def_prof or not (base_dir / def_prof).is_file():
+            continue
+        cand_v = parse_version_tuple(cand.new_version)
+        rec_v = parse_version_tuple(str(rec.get("version") or ""))
+        if cand_v != (0,) and rec_v != (0,):
+            if cand_v > rec_v:
+                return False
+            if cand_v < rec_v:
+                return True
+            cand_d = parse_any_date(cand.new_date)
+            rec_d = parse_any_date(str(rec.get("driver_date") or ""))
+            if cand_d and rec_d and cand_d > rec_d:
+                return False
+            return True
+        return True
+    return False
 
 
 class MainWindow(QMainWindow):
@@ -352,6 +391,7 @@ class MainWindow(QMainWindow):
         self.updates_view.request_batch_download.connect(self.start_batch_download_and_verify)
         self.updates_view.request_install_queued.connect(self.start_install_queued_downloads)
         self.updates_view.request_open_preflight_for_item.connect(self._open_preflight_report)
+        self.updates_view.request_show_block_reason.connect(self._show_queued_block_reason)
         self.updates_view.request_ignore_candidate.connect(self._ignore_update_candidate)
         self.updates_view.request_install_game_component.connect(self._start_install_game_component)
         self.updates_view.request_system_reboot.connect(self._prompt_system_reboot)
@@ -1102,6 +1142,7 @@ class MainWindow(QMainWindow):
         self.updates_view.set_busy(True, "Initialisiere Hardware- & Treiberscan...", mode="scan")
         self.updates_view.set_scan_progress(5, "Lese PnP-Geräte & DriverStore...")
         ignored_keys = self.audit_db.get_ignored_keys()
+        applied_icms = self.audit_db.get_applied_monitor_icm_packages()
 
         def _job(progress_cb=None):
             def _step(pct: int, text: str) -> None:
@@ -1205,6 +1246,7 @@ class MainWindow(QMainWindow):
                 c for c in deduped
                 if (c.device_instance_id or c.update_id).strip().lower() not in ignored_keys
                 and c.update_id.strip().lower() not in ignored_keys
+                and not is_monitor_candidate_satisfied_by_applied_icm(c, applied_icms)
             ]
             return inv, health, assessments, deduped
 
@@ -1295,6 +1337,18 @@ class MainWindow(QMainWindow):
         ]
         QMessageBox.information(self, "WHQL-Prüfbericht", "\n".join(lines))
 
+    def _show_queued_block_reason(self, item: QueuedDriverDownload) -> None:
+        if item.preflight_report is not None:
+            self._open_preflight_report(item.preflight_report)
+            return
+        title = item.candidate.device_name or item.candidate.title
+        reason = describe_queued_block_reason(item)
+        QMessageBox.warning(
+            self,
+            "Installation blockiert",
+            f"Die Installation wurde aus Sicherheitsgründen blockiert:\n\n• {title}: {reason}",
+        )
+
     def start_batch_download_and_verify(
         self,
         candidates: list[UpdateCandidate],
@@ -1329,11 +1383,22 @@ class MainWindow(QMainWindow):
                 if it.preflight_report is not None:
                     self.last_preflight = it.preflight_report
 
+            if blocked:
+                blocked_details = " | ".join(
+                    f"{it.candidate.device_name or it.candidate.title}: {describe_queued_block_reason(it)}"
+                    for it in blocked[:5]
+                )
+                if len(blocked_details) > 420:
+                    blocked_details = blocked_details[:417] + "..."
+                audit_details = f"Blockiert/Fehler: {len(blocked)} ({blocked_details})"
+            else:
+                audit_details = "Blockiert/Fehler: 0"
+
             self.audit_db.log(
                 "VERIFY",
                 "Download & Signatur-/WHQL-Prüfung abgeschlossen",
                 f"{dl_ok}/{len(candidates)} geladen, {len(ready)} bereit",
-                f"Blockiert/Fehler: {len(blocked)}",
+                audit_details,
                 "SUCCESS" if ready else "WARNING",
             )
             self._refresh_audit_log()
@@ -1347,13 +1412,7 @@ class MainWindow(QMainWindow):
                 reasons: list[str] = []
                 for it in blocked[:5]:
                     title = it.candidate.device_name or it.candidate.title
-                    rep = it.preflight_report
-                    if rep is not None:
-                        fails = [c.summary for c in rep.checks if c.blocking and c.status.value == "FAIL"]
-                        detail = "; ".join(fails) if fails else (rep.verdict_summary or rep.verdict_title)
-                    else:
-                        detail = it.error_message or it.vendor_verification_note or "Prüfung fehlgeschlagen."
-                    reasons.append(f"• {title}: {detail}")
+                    reasons.append(f"• {title}: {describe_queued_block_reason(it)}")
                 QMessageBox.warning(
                     self,
                     "Installation blockiert",
@@ -1613,6 +1672,8 @@ class MainWindow(QMainWindow):
 
         if session.installed_update_ids:
             self._refresh_driverstore_after_cleanup()
+            if self.tools_view._monitors_color or ("Farbprofil" in (session.summary + " " + session.details)):
+                self._refresh_monitor_color_profiles()
         if not session.success:
             QMessageBox.warning(self, "Installation Hinweis", f"{session.summary}\n\n{session.details}")
             return
@@ -1621,6 +1682,12 @@ class MainWindow(QMainWindow):
             msg_ok += (
                 "\n\nHinweis: Der vorherige Treiber wurde automatisch gesichert und kann jederzeit "
                 "unter Protokoll → Treiber-Rollback & Sicherungs-Tresor wiederhergestellt werden."
+            )
+        blocked_left = [q for q in self.queued_downloads if not q.ready_to_install]
+        if blocked_left:
+            msg_ok += "\n\nÜbersprungene / blockierte Pakete:\n" + "\n".join(
+                f"• {q.candidate.device_name or q.candidate.title}: {describe_queued_block_reason(q)}"
+                for q in blocked_left[:5]
             )
         QMessageBox.information(self, "Installation abgeschlossen", msg_ok)
 

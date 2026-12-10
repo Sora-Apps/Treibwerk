@@ -190,6 +190,7 @@ class ParsedInfInfo:
     syntax_errors: list[str] = field(default_factory=list)
     encoding: str = "utf-8"
     has_add_software: bool = False
+    icm_profiles: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -209,6 +210,9 @@ class PreFlightReport:
     risk_level: str = "HOCH"   # NIEDRIG, MITTEL, HOCH, BLOCKIERT
     verdict_title: str = ""
     verdict_summary: str = ""
+    monitor_icm_only_files: list[str] = field(default_factory=list)
+    stripped_bloatware_files: list[str] = field(default_factory=list)
+    companion_bloatware_stripped: bool = False
 
     @property
     def pass_count(self) -> int:

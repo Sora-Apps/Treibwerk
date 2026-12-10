@@ -310,4 +310,27 @@ def parse_inf_file(inf_path: str | Path) -> ParsedInfInfo:
                     ref_files.append(fname_clean)
 
     info.referenced_files = ref_files
+
+    # --- 4. ICM-Farbprofile in Deklarationsreihenfolge (HKR,,ICMProfile,... vor SourceDisksFiles) ---
+    icm_profiles: list[str] = []
+    seen_icms: set[str] = set()
+    icm_reg_rx = re.compile(r"^hkr\s*,[^,]*,\s*icmprofile\s*,[^,]*,(.+)$", re.IGNORECASE)
+    for lines in sections.values():
+        for line in lines:
+            m_icm = icm_reg_rx.match(line)
+            if not m_icm:
+                continue
+            for raw_val in _split_csv_inf(m_icm.group(1)):
+                val = _expand_strings(raw_val, strings).strip().strip('"').strip()
+                if not val or not val.lower().endswith((".icm", ".icc")):
+                    continue
+                low_v = val.lower()
+                if low_v not in seen_icms:
+                    seen_icms.add(low_v)
+                    icm_profiles.append(val)
+    for fname in ref_files:
+        if fname.lower().endswith((".icm", ".icc")) and fname.lower() not in seen_icms:
+            seen_icms.add(fname.lower())
+            icm_profiles.append(fname)
+    info.icm_profiles = icm_profiles
     return info

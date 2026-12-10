@@ -196,6 +196,7 @@ PCI_KNOWN_DEVICES: dict[tuple[str, str], str] = {
     ("1022", "14CA"): "AMD Platform Security Processor (PSP / TPM)",
     ("1022", "15C7"): "AMD Platform Security Processor (PSP / TPM)",
     ("1022", "1649"): "AMD Platform Security Processor (PSP / TPM)",
+    ("1022", "14DE"): "AMD PCIe-Systemgerät (AMD Interface / Chipsatz)",
     ("1022", "790B"): "AMD SMBus-Chipsatztreiber",
     ("1022", "149C"): "AMD USB 3.10 eXtensible-Hostcontroller",
     ("1022", "14CD"): "AMD USB 3.10 eXtensible-Hostcontroller",

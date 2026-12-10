@@ -760,6 +760,8 @@ def _install_and_activate_profile(
     monitor_device_name: str,
     profile_src_path: Path,
     per_user: bool | None = None,
+    *,
+    set_default: bool = True,
 ) -> tuple[bool, str]:
     ok_valid, valid_msg = validate_icc_profile_file(profile_src_path)
     if not ok_valid:
@@ -775,7 +777,10 @@ def _install_and_activate_profile(
 
     if not mscms.InstallColorProfileW(None, str(profile_src_path)):
         err = ctypes.get_last_error()
-        return False, f"InstallColorProfileW fehlgeschlagen (Fehler {err})."
+        installed_target = get_windows_color_directory() / profile_src_path.name
+        ok_existing, _ = validate_icc_profile_file(installed_target) if installed_target.is_file() else (False, "")
+        if not ok_existing:
+            return False, f"InstallColorProfileW fehlgeschlagen (Fehler {err})."
 
     profile_filename = profile_src_path.name
     if per_user is None:
@@ -786,6 +791,8 @@ def _install_and_activate_profile(
     last_err = 0
     for scope in scopes_to_try:
         if mscms.WcsAssociateColorProfileWithDevice(scope, profile_filename, monitor_device_name):
+            if not set_default:
+                return True, f"Farbprofil '{profile_filename}' zugeordnet."
             if mscms.WcsSetDefaultColorProfile(
                 scope, monitor_device_name, _CPT_ICC, _CPST_NONE, 0, profile_filename
             ):
@@ -799,6 +806,150 @@ def _install_and_activate_profile(
                 return True, f"Farbprofil '{profile_filename}' aktiviert."
         last_err = ctypes.get_last_error()
     return False, f"Farbprofil-Zuordnung fehlgeschlagen (Win32-Fehler {last_err})."
+
+
+_GENERIC_MONITOR_PNP_MARKERS = {"DEFAULT_MONITOR", "PNP09FF", "GENERIC"}
+_MONITOR_PNP_RX = re.compile(r"(?:MONITOR|DISPLAY)\\([A-Za-z0-9_-]{4,24})(?:\\|$|\s|,)", re.IGNORECASE)
+
+
+def extract_monitor_pnp_ids(values: list[str]) -> set[str]:
+    """Extrahiert Hersteller-Monitor-PnP-IDs (z. B. AUSAA02, GSM7798, SAM70AB) aus HWIDs/Instanz-IDs."""
+    found: set[str] = set()
+    for raw in values:
+        txt = (raw or "").strip()
+        if not txt:
+            continue
+        for m in _MONITOR_PNP_RX.finditer(txt):
+            pnp = m.group(1).strip().upper()
+            if pnp and pnp not in _GENERIC_MONITOR_PNP_MARKERS:
+                found.add(pnp)
+    return found
+
+
+def _order_icm_paths(icm_paths: list[Path], preferred_order: list[str] | None = None) -> list[Path]:
+    if not preferred_order:
+        return list(icm_paths)
+    rank_by_name: dict[str, int] = {}
+    for idx, raw_name in enumerate(preferred_order):
+        key = Path(raw_name).name.strip().lower()
+        if key and key not in rank_by_name:
+            rank_by_name[key] = idx
+    return [
+        p
+        for _, p in sorted(
+            enumerate(icm_paths),
+            key=lambda item: (rank_by_name.get(item[1].name.lower(), len(rank_by_name)), item[0]),
+        )
+    ]
+
+
+def _pick_default_monitor_icm(
+    icm_paths: list[Path],
+    monitor: MonitorColorInfo | None = None,
+    preferred_order: list[str] | None = None,
+) -> Path:
+    """Wählt für SDR automatisch das passendste offizielle Hersteller-Farbprofil (P3 vs. sRGB vs. INF-Reihenfolge)."""
+    ordered = _order_icm_paths(icm_paths, preferred_order=preferred_order)
+    if len(ordered) == 1:
+        return ordered[0]
+
+    non_hdr = [p for p in ordered if "hdr" not in p.stem.lower()]
+    pool = non_hdr or ordered
+
+    if monitor is not None and monitor.edid is not None:
+        p3_cov = monitor.edid.dci_p3_coverage_pct
+        if p3_cov >= 88.0:
+            for p in pool:
+                stem = p.stem.lower()
+                if any(tok in stem for tok in ("displayp3", "dci-p3", "dcip3", "p3", "wide", "native")):
+                    return p
+        elif p3_cov < 82.0:
+            for p in pool:
+                if "srgb" in p.stem.lower():
+                    return p
+
+    return pool[0]
+
+
+def install_official_monitor_icm_profiles(
+    icm_files: list[str | Path],
+    *,
+    target_pnp_ids: set[str] | None = None,
+    preferred_order: list[str] | None = None,
+) -> tuple[bool, str, dict[str, object]]:
+    """Installiert und aktiviert geprüfte offizielle .icm/.icc-Farbprofile für passende Monitore ohne INF-Bloatware."""
+    raw_paths = [Path(p) for p in icm_files if p]
+    valid_paths: list[Path] = []
+    seen_names: set[str] = set()
+    for p in _order_icm_paths(raw_paths, preferred_order=preferred_order):
+        if p.suffix.lower() not in (".icm", ".icc") or not p.is_file():
+            continue
+        ok_val, _ = validate_icc_profile_file(p)
+        if not ok_val:
+            continue
+        low_n = p.name.lower()
+        if low_n not in seen_names:
+            seen_names.add(low_n)
+            valid_paths.append(p)
+
+    if not valid_paths:
+        return False, "Keine gültigen .icm/.icc-Farbprofile im Paket gefunden.", {}
+
+    monitors = list_connected_monitors_color_info()
+    if target_pnp_ids:
+        want = {p.strip().upper() for p in target_pnp_ids if p and p.strip()}
+        matched_monitors = [m for m in monitors if (m.pnp_id or "").strip().upper() in want]
+        if not matched_monitors:
+            return False, f"Kein passender angeschlossener Monitor für {', '.join(sorted(want))} gefunden.", {}
+    elif len(monitors) == 1:
+        matched_monitors = monitors
+    else:
+        return False, "Kein eindeutiger Zielmonitor erkannt.", {}
+
+    staged_dir = get_staging_dir() / "icc_profiles"
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    staged_icms: list[Path] = []
+    for src in valid_paths:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", src.name)
+        dst = staged_dir / safe_name
+        if src.resolve() != dst.resolve():
+            shutil.copy2(src, dst)
+        staged_icms.append(dst)
+
+    applied_monitors: list[MonitorColorInfo] = []
+    chosen_defaults: list[str] = []
+    last_err_msg = ""
+
+    for mon in matched_monitors:
+        wcs_key = mon.device_id or mon.monitor_device_name
+        default_icm = _pick_default_monitor_icm(staged_icms, monitor=mon, preferred_order=preferred_order)
+        for p in staged_icms:
+            if p != default_icm:
+                _install_and_activate_profile(wcs_key, p, set_default=False)
+        ok_def, msg_def = _install_and_activate_profile(wcs_key, default_icm, set_default=True)
+        if ok_def:
+            applied_monitors.append(mon)
+            chosen_defaults.append(default_icm.name)
+        else:
+            last_err_msg = msg_def
+
+    if not applied_monitors:
+        return False, last_err_msg or "Farbprofil-Aktivierung fehlgeschlagen.", {}
+
+    default_profile = chosen_defaults[0]
+    installed_names = [p.name for p in staged_icms]
+    mon_names = [m.friendly_name for m in applied_monitors]
+    summary = (
+        f"Offizielle(s) Farbprofil(e) für {', '.join(mon_names)} aktiviert "
+        f"(Standard: {default_profile}; {len(installed_names)} Profil(e) hinterlegt)."
+    )
+    meta: dict[str, object] = {
+        "monitors": mon_names,
+        "pnp_ids": sorted({(m.pnp_id or "").strip().upper() for m in applied_monitors if m.pnp_id}),
+        "installed_profiles": installed_names,
+        "default_profile": default_profile,
+    }
+    return True, summary, meta
 
 
 def apply_edid_profile_for_monitor(monitor: MonitorColorInfo) -> tuple[bool, str]:

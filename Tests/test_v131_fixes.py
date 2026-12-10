@@ -394,10 +394,77 @@ class TestMultiInfWhqlAndBloatwareFilter(unittest.TestCase):
             rep_pure = run_preflight_verification(pure_inf, system_devices=[], strict_whql=False)
             self.assertIsNone(next((c for c in rep_pure.checks if c.id == "oem_bloatware"), None))
 
-            bloat_dir = Path(td) / "bloat_mon"
+            # 2. Monitor-INF mit gültigem .icm + Bloatware (.exe / AddSoftware) -> Smart-Extract aktiviert!
+            from treibwerk.core.monitor_color import EdidColorimetry, build_icc_v2_profile_bytes
+            from treibwerk.models import PeHvciResult
+
+            bloat_dir = Path(td) / "bloat_mon_icm"
             bloat_dir.mkdir()
+            edid_sample = EdidColorimetry(
+                manufacturer_id="AUS",
+                product_code="AA02",
+                model_name="XG27AQWMG",
+                serial_number="123",
+                gamma=2.2,
+                red_xy=(0.680, 0.320),
+                green_xy=(0.265, 0.690),
+                blue_xy=(0.150, 0.060),
+                white_xy=(0.3127, 0.3290),
+                srgb_coverage_pct=100.0,
+                dci_p3_coverage_pct=99.0,
+            )
+            (bloat_dir / "ASUS_Display_DisplayP3.icm").write_bytes(build_icc_v2_profile_bytes(edid_sample))
+            (bloat_dir / "DisplayWidgetCenterInstallService.exe").write_bytes(b"MZ" + b"\x00" * 64)
             bloat_inf = bloat_dir / "asus_mon_setup.inf"
             bloat_inf.write_text(
+                '[Version]\nSignature="$WINDOWS NT$"\nClass=Monitor\n'
+                'ClassGuid={4d36e96e-e325-11ce-bfc1-08002be10318}\n'
+                'Provider="ASUSTeK"\nDriverVer=01/01/2026, 1.0.0.5\n'
+                '[Manufacturer]\n"ASUS"=Models,NTamd64\n'
+                '[Models.NTamd64]\n"ASUS PG27AQDM"=Inst,MONITOR\\AUS27B1\n'
+                '[SourceDisksFiles]\nASUS_Display_DisplayP3.icm=1\nDisplayWidgetCenterInstallService.exe=1\n'
+                '[Inst.NTamd64.Software]\n'
+                'AddSoftware = DisplayWidgetCenter,,SoftwareSection\n',
+                encoding="utf-8",
+            )
+            fake_whql = WhqlSignatureInfo(
+                file_path=str(bloat_dir / "asus.cat"),
+                is_valid_signature=True,
+                is_whql_certified=True,
+                trust_level=WhqlTrustLevel.WHQL_VERIFIED,
+                signer_cn="Microsoft Windows Hardware Compatibility Publisher",
+                issuer_cn="Microsoft Windows Hardware Compatibility PCA 2010",
+                eku_oids=["1.3.6.1.4.1.311.10.3.5"],
+                verified_member_files=3,
+            )
+            with (
+                patch("treibwerk.core.preflight_verifier.verify_driver_package_whql", return_value=fake_whql),
+                patch("treibwerk.core.preflight_verifier.analyze_pe_binary") as mock_pe,
+            ):
+                mock_pe.return_value = PeHvciResult(
+                    str(bloat_dir / "DisplayWidgetCenterInstallService.exe"),
+                    "DisplayWidgetCenterInstallService.exe",
+                    True,
+                    True,
+                    0x8664,
+                )
+                (bloat_dir / "asus.cat").write_bytes(b"CAT")
+                rep_bloat = run_preflight_verification(bloat_inf, system_devices=[], strict_whql=True)
+            bloat_chk = next((c for c in rep_bloat.checks if c.id == "oem_bloatware"), None)
+            self.assertIsNotNone(bloat_chk)
+            self.assertEqual(bloat_chk.status, CheckStatus.WARN)
+            self.assertFalse(bloat_chk.blocking)
+            self.assertTrue(rep_bloat.whql_passed)
+            self.assertTrue(rep_bloat.overall_safe_to_install)
+            self.assertTrue(rep_bloat.companion_bloatware_stripped)
+            self.assertEqual([Path(p).name for p in rep_bloat.monitor_icm_only_files], ["ASUS_Display_DisplayP3.icm"])
+            self.assertIn("DisplayWidgetCenterInstallService.exe", rep_bloat.stripped_bloatware_files)
+
+            # 3. Monitor-INF mit Bloatware OHNE gültige .icm-Dateien -> bleibt strikt BLOCKIERT!
+            no_icm_dir = Path(td) / "bloat_mon_no_icm"
+            no_icm_dir.mkdir()
+            no_icm_inf = no_icm_dir / "asus_no_icm.inf"
+            no_icm_inf.write_text(
                 '[Version]\nSignature="$WINDOWS NT$"\nClass=Monitor\n'
                 'ClassGuid={4d36e96e-e325-11ce-bfc1-08002be10318}\n'
                 'Provider="ASUSTeK"\nDriverVer=01/01/2026, 1.0.0.5\n'
@@ -407,11 +474,13 @@ class TestMultiInfWhqlAndBloatwareFilter(unittest.TestCase):
                 'AddSoftware = DisplayWidgetCenter,,SoftwareSection\n',
                 encoding="utf-8",
             )
-            rep_bloat = run_preflight_verification(bloat_inf, system_devices=[], strict_whql=False)
-            bloat_chk = next((c for c in rep_bloat.checks if c.id == "oem_bloatware"), None)
-            self.assertIsNotNone(bloat_chk)
-            self.assertEqual(bloat_chk.status, CheckStatus.FAIL)
-            self.assertTrue(bloat_chk.blocking)
+            rep_no_icm = run_preflight_verification(no_icm_inf, system_devices=[], strict_whql=False)
+            no_icm_chk = next((c for c in rep_no_icm.checks if c.id == "oem_bloatware"), None)
+            self.assertIsNotNone(no_icm_chk)
+            self.assertEqual(no_icm_chk.status, CheckStatus.FAIL)
+            self.assertTrue(no_icm_chk.blocking)
+            self.assertFalse(rep_no_icm.overall_safe_to_install)
+            self.assertFalse(rep_no_icm.companion_bloatware_stripped)
 
     def test_extended_runtimes_catalog_msi_and_batch_install(self) -> None:
         from PyQt6.QtWidgets import QApplication

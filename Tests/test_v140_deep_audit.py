@@ -590,6 +590,160 @@ class TestV140DeepAudit(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         _extract_cab(cab, p / "bad_out")
 
+    def test_v142_amd_signer_check9_multidevice_hwid_and_block_reason_ui(self) -> None:
+        from treibwerk.models import QueuedDriverDownload
+        from treibwerk.ui.views.updates_view import DriverCardWidget, describe_queued_block_reason
+
+        # 1. Vendor CN Whitelist: "Advanced Micro Devices" (ohne Inc.) akzeptiert, Spoofs weiterhin blockiert
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "amd_chipset.exe"
+            exe.write_bytes(b"MZ" + b"\x00" * 128)
+            with patch(
+                "treibwerk.core.vendor_drivers.analyze_pe_binary",
+                return_value=PeHvciResult(str(exe), "amd_chipset.exe", True, True, 0x8664),
+            ):
+                with patch(
+                    "treibwerk.core.vendor_drivers.verify_file_whql_signature",
+                    return_value=WhqlSignatureInfo(str(exe), True, signer_cn="Advanced Micro Devices", thumbprint="ABCD1234" * 4),
+                ):
+                    ok_amd, msg_amd = verify_vendor_installer_exe(exe, "AMD")
+                    self.assertTrue(ok_amd, msg_amd)
+
+                with patch(
+                    "treibwerk.core.vendor_drivers.verify_file_whql_signature",
+                    return_value=WhqlSignatureInfo(str(exe), True, signer_cn="Evil AMD Clone", thumbprint="0000" * 8),
+                ):
+                    ok_spoof, _ = verify_vendor_installer_exe(exe, "AMD")
+                    self.assertFalse(ok_spoof)
+
+                with patch(
+                    "treibwerk.core.vendor_drivers.verify_file_whql_signature",
+                    return_value=WhqlSignatureInfo(str(exe), True, signer_cn="NVIDIA", thumbprint="1111" * 8),
+                ):
+                    ok_nv, _ = verify_vendor_installer_exe(exe, "NVIDIA")
+                    self.assertTrue(ok_nv)
+
+                with patch(
+                    "treibwerk.core.vendor_drivers.verify_file_whql_signature",
+                    return_value=WhqlSignatureInfo(str(exe), True, signer_cn="Intel", thumbprint="2222" * 8),
+                ):
+                    ok_in, _ = verify_vendor_installer_exe(exe, "INTEL")
+                    self.assertTrue(ok_in)
+
+        # 2. Offline-HWID PCI 1022:14DE aufgelöst
+        hwid_14de = resolve_hardware_id_info([r"PCI\VEN_1022&DEV_14DE&SUBSYS_00000000"])
+        self.assertIsNotNone(hwid_14de)
+        self.assertIn("1022:14DE", hwid_14de.summary_de)
+        self.assertIn("AMD PCIe-Systemgerät", hwid_14de.summary_de)
+
+        # 3. Check 9 Multi-Device: Code-28 Zielgerät + bereits neueres Geschwistergerät
+        with tempfile.TemporaryDirectory() as td:
+            pkg_dir = Path(td) / "amd_iface"
+            pkg_dir.mkdir()
+            (pkg_dir / "amdinterface.cat").write_bytes(b"CAT")
+            inf_p = pkg_dir / "AMDInterface.inf"
+            inf_p.write_text(
+                '[Version]\nSignature="$Windows NT$"\nClass=System\n'
+                'ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}\n'
+                'Provider="Advanced Micro Devices, Inc"\nCatalogFile=AMDInterface.cat\n'
+                'DriverVer=07/08/2026, 2.0.0.29\n'
+                '[Manufacturer]\n"AMD"=Models,NTamd64\n'
+                '[Models.NTamd64]\n'
+                '"AMD Interface"=AMDPCI,PCI\\VEN_1022&DEV_14DE\n'
+                '"AMD SMBus"=AMDPCI,PCI\\VEN_1022&DEV_790B\n',
+                encoding="utf-8",
+            )
+            dev_code28 = DeviceInfo(
+                instance_id=r"PCI\VEN_1022&DEV_14DE\4&1111",
+                description="PCI-Gerät",
+                class_name="Unknown",
+                class_guid="",
+                manufacturer="",
+                status="Error",
+                problem_code=28,
+                hardware_ids=[r"PCI\VEN_1022&DEV_14DE"],
+            )
+            dev_newer = DeviceInfo(
+                instance_id=r"PCI\VEN_1022&DEV_790B\4&2222",
+                description="AMD SMBus",
+                class_name="System",
+                class_guid="{4d36e97d-e325-11ce-bfc1-08002be10318}",
+                manufacturer="AMD",
+                status="Started",
+                driver_version="5.12.0.44",
+                driver_date="2026-09-01",
+                hardware_ids=[r"PCI\VEN_1022&DEV_790B"],
+            )
+            fake_whql = WhqlSignatureInfo(
+                file_path=str(pkg_dir / "amdinterface.cat"),
+                is_valid_signature=True,
+                is_whql_certified=True,
+                trust_level=WhqlTrustLevel.WHQL_VERIFIED,
+                signer_cn="Microsoft Windows Hardware Compatibility Publisher",
+                issuer_cn="Microsoft Windows Hardware Compatibility PCA 2010",
+                eku_oids=["1.3.6.1.4.1.311.10.3.5"],
+                verified_member_files=1,
+            )
+            with patch("treibwerk.core.preflight_verifier.verify_driver_package_whql", return_value=fake_whql):
+                rep_target = run_preflight_verification(
+                    inf_p,
+                    system_devices=[dev_code28, dev_newer],
+                    strict_whql=True,
+                    block_downgrade=True,
+                    target_device_instance_id=dev_code28.instance_id,
+                )
+                chk9_t = next(c for c in rep_target.checks if c.id == "version_guard")
+                self.assertEqual(chk9_t.status, CheckStatus.PASS)
+                self.assertFalse(chk9_t.blocking)
+                self.assertTrue(rep_target.overall_safe_to_install)
+
+                rep_mixed = run_preflight_verification(
+                    inf_p,
+                    system_devices=[dev_code28, dev_newer],
+                    strict_whql=True,
+                    block_downgrade=True,
+                )
+                chk9_m = next(c for c in rep_mixed.checks if c.id == "version_guard")
+                self.assertEqual(chk9_m.status, CheckStatus.WARN)
+                self.assertFalse(chk9_m.blocking)
+                self.assertTrue(rep_mixed.overall_safe_to_install)
+
+                rep_down = run_preflight_verification(
+                    inf_p,
+                    system_devices=[dev_code28, dev_newer],
+                    strict_whql=True,
+                    block_downgrade=True,
+                    target_device_instance_id=dev_newer.instance_id,
+                )
+                chk9_d = next(c for c in rep_down.checks if c.id == "version_guard")
+                self.assertEqual(chk9_d.status, CheckStatus.FAIL)
+                self.assertTrue(chk9_d.blocking)
+                self.assertFalse(rep_down.overall_safe_to_install)
+
+        # 4. UI: BLOCKIERT-Badge-Tooltip & "Blockier-Grund anzeigen" im •••-Menü
+        cand = UpdateCandidate(
+            update_id="amd-chipset-test",
+            title="AMD Chipset Software 8.11.26.148 (WHQL)",
+            source="AMD Direkt (WHQL)",
+            device_name="AMD Chipsatz",
+        )
+        q_blocked = QueuedDriverDownload(
+            candidate=cand,
+            is_vendor_exe=True,
+            ready_to_install=False,
+            error_message="BLOCKIERT: Signaturgeber stimmt nicht überein!",
+        )
+        self.assertIn("Signaturgeber", describe_queued_block_reason(q_blocked))
+        card = DriverCardWidget(cand, checked=True, queued_item=q_blocked)
+        try:
+            self.assertIn("Signaturgeber", card.lbl_q.toolTip())
+            captured_actions: list[str] = []
+            with patch("treibwerk.ui.views.updates_view.QMenu.exec", lambda self_menu, *_a: captured_actions.extend(act.text() for act in self_menu.actions())):
+                card._open_menu()
+            self.assertIn("Blockier-Grund anzeigen", captured_actions)
+        finally:
+            card.close()
+
 
 if __name__ == "__main__":
     unittest.main()

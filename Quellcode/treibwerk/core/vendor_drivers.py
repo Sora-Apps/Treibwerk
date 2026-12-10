@@ -1673,8 +1673,15 @@ def verify_vendor_installer_exe(exe_path: str | Path, expected_vendor: str) -> t
         return False, f"BLOCKIERT: Digitale Signatur ungültig ({sig.winverify_status_hex} — {sig.status_message})!"
 
     cn_low = (sig.signer_cn or "").strip().lower()
-    nvidia_cns = {"nvidia corporation", "nvidia corp.", "nvidia corp"}
-    amd_cns = {"advanced micro devices, inc.", "advanced micro devices inc.", "advanced micro devices, inc", "amd"}
+    nvidia_cns = {"nvidia corporation", "nvidia corp.", "nvidia corp", "nvidia"}
+    amd_cns = {
+        "advanced micro devices, inc.",
+        "advanced micro devices inc.",
+        "advanced micro devices, inc",
+        "advanced micro devices inc",
+        "advanced micro devices",
+        "amd",
+    }
     intel_cns = {
         "intel corporation",
         "intel(r) corporation",
@@ -1682,6 +1689,7 @@ def verify_vendor_installer_exe(exe_path: str | Path, expected_vendor: str) -> t
         "intel(r) wireless",
         "intel corp.",
         "intel corp",
+        "intel",
     }
     ev = expected_vendor.upper()
     if "NVIDIA" in ev:

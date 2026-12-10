@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
@@ -104,6 +105,26 @@ class _QuickTileFrame(QFrame):
         super().mouseReleaseEvent(event)
 
 
+def describe_queued_block_reason(queued_item: QueuedDriverDownload) -> str:
+    """Gibt den verständlichen Blockier-/Fehler-Grund eines geprüften Downloads zurück."""
+    rep = queued_item.preflight_report
+    if rep is not None:
+        blocking_fails = [
+            c.summary for c in rep.checks if c.blocking and c.status.value == "FAIL" and c.summary
+        ]
+        if blocking_fails:
+            return "; ".join(blocking_fails)
+        any_fails = [c.summary for c in rep.checks if c.status.value == "FAIL" and c.summary]
+        if any_fails:
+            return "; ".join(any_fails)
+        return rep.verdict_summary or rep.verdict_title or "Sicherheitsprüfung fehlgeschlagen."
+    return (
+        queued_item.error_message
+        or queued_item.vendor_verification_note
+        or "Sicherheitsprüfung fehlgeschlagen."
+    )
+
+
 class DriverCardWidget(QFrame):
     """Einzelne moderne Treiber-Update-Karte mit Icon, Gerätename, Datum, WHQL-Schild & Aktualisieren-Button."""
 
@@ -111,6 +132,7 @@ class DriverCardWidget(QFrame):
     request_update_one = pyqtSignal(object)
     request_download_only = pyqtSignal(object)
     request_open_report = pyqtSignal(object)
+    request_show_block_reason = pyqtSignal(object)
     request_show_details = pyqtSignal(object)
     request_ignore = pyqtSignal(object)
 
@@ -199,10 +221,44 @@ class DriverCardWidget(QFrame):
         info_row.addWidget(lbl_src)
 
         if queued_item is not None:
-            lbl_q = QLabel("Bereit" if queued_item.ready_to_install else "BLOCKIERT")
-            lbl_q.setProperty("badge", "whql" if queued_item.ready_to_install else "blocked")
-            lbl_q.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            info_row.addWidget(lbl_q)
+            rep = queued_item.preflight_report
+            is_smart_icm = bool(
+                queued_item.ready_to_install and rep is not None and rep.companion_bloatware_stripped
+            )
+            badge_txt = (
+                "Bereit (Nur Farbprofile)"
+                if is_smart_icm
+                else ("Bereit" if queued_item.ready_to_install else "BLOCKIERT")
+            )
+            self.lbl_q = QLabel(badge_txt)
+            self.lbl_q.setProperty("badge", "whql" if queued_item.ready_to_install else "blocked")
+            self.lbl_q.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            if is_smart_icm and rep is not None:
+                icm_names = ", ".join(Path(p).name for p in rep.monitor_icm_only_files) or "-"
+                bloat_names = ", ".join(rep.stripped_bloatware_files) or "Hersteller-Begleitkomponenten"
+                self.lbl_q.setToolTip(
+                    format_tooltip(
+                        [
+                            "Smart-Bloatware-Filter aktiv",
+                            f"Installiert nur offizielle WHQL-Farbprofile: {icm_names}",
+                            f"Übersprungene Begleitsoftware: {bloat_names}",
+                        ]
+                    )
+                )
+            elif queued_item.ready_to_install:
+                self.lbl_q.setToolTip(
+                    format_tooltip(
+                        [
+                            "Geprüft & bereit",
+                            queued_item.vendor_verification_note or "WHQL-/Signaturprüfung bestanden.",
+                        ]
+                    )
+                )
+            else:
+                self.lbl_q.setToolTip(
+                    format_tooltip(["Installation blockiert", describe_queued_block_reason(queued_item)])
+                )
+            info_row.addWidget(self.lbl_q)
 
         info_row.addStretch()
         lay.addLayout(info_row, 1)
@@ -269,6 +325,10 @@ class DriverCardWidget(QFrame):
             act_rep = QAction("WHQL-Prüfbericht anzeigen", menu)
             act_rep.triggered.connect(lambda: self.request_open_report.emit(self.queued_item.preflight_report))
             menu.addAction(act_rep)
+        elif self.queued_item is not None and not self.queued_item.ready_to_install:
+            act_blk = QAction("Blockier-Grund anzeigen", menu)
+            act_blk.triggered.connect(lambda: self.request_show_block_reason.emit(self.queued_item))
+            menu.addAction(act_blk)
 
         act_det = QAction("Details / Hardware-ID", menu)
         act_det.triggered.connect(lambda: self.request_show_details.emit(self.candidate))
@@ -293,6 +353,7 @@ class UpdatesView(QWidget):
     request_batch_download = pyqtSignal(list, bool, bool, bool)      # candidates, auto_install, rp, bkp
     request_install_queued = pyqtSignal(list, bool, bool)            # queued_items, rp, bkp
     request_open_preflight_for_item = pyqtSignal(object)
+    request_show_block_reason = pyqtSignal(object)
     request_ignore_candidate = pyqtSignal(object)                    # UpdateCandidate
     request_install_game_component = pyqtSignal(object)              # GameComponentInfo
     request_system_reboot = pyqtSignal()
@@ -1053,6 +1114,7 @@ class UpdatesView(QWidget):
                     card.request_update_one.connect(self._on_update_single)
                     card.request_download_only.connect(self._on_download_single)
                     card.request_open_report.connect(self.request_open_preflight_for_item.emit)
+                    card.request_show_block_reason.connect(self.request_show_block_reason.emit)
                     card.request_show_details.connect(self._show_candidate_details)
                     card.request_ignore.connect(self.request_ignore_candidate.emit)
                     if self._is_scanning:

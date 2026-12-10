@@ -29,6 +29,7 @@ from treibwerk.config import (
     get_staging_dir,
     is_oem_companion_bloatware_candidate,
 )
+from treibwerk.core.monitor_color import validate_icc_profile_file
 from treibwerk.core.pe_hvci_analyzer import analyze_pe_binary
 from treibwerk.core.whql_crypto import (
     verify_catalog_members,
@@ -379,6 +380,7 @@ def run_preflight_verification(
     keep_extracted: bool = False,
     sandbox_root: Optional[Path] = None,
     block_downgrade: bool = False,
+    target_device_instance_id: str = "",
 ) -> PreFlightReport:
     """Führt den vollständigen 10-Punkte-Treiberprüfer ohne jeglichen OS-Eingriff durch."""
     src = Path(source_path)
@@ -1009,8 +1011,20 @@ def run_preflight_verification(
             downgrades: list[str] = []
             upgrades: list[str] = []
             same_ver: list[str] = []
+            upgrade_ids: set[str] = set()
+            same_ids: set[str] = set()
+            downgrade_ids: set[str] = set()
+            matched_inst_ids: set[str] = set()
             for dev in matched_devices:
+                inst_key = (dev.instance_id or "").strip().upper()
+                if inst_key:
+                    matched_inst_ids.add(inst_key)
                 cur_ver = parse_version_tuple(dev.driver_version)
+                if dev.problem_code == 28 or cur_ver == (0,):
+                    upgrades.append(f"{dev.description}: aktuell ohne Treiber/Version -> {parsed.driver_version}")
+                    if inst_key:
+                        upgrade_ids.add(inst_key)
+                    continue
                 is_dev_inbox = bool(
                     dev.is_inbox
                     or dev.driver_date == "2006-06-21"
@@ -1030,59 +1044,136 @@ def run_preflight_verification(
                     and pkg_d >= min_oem_d
                 ):
                     upgrades.append(f"{dev.description}: Windows-Inbox ({dev.driver_version}) -> OEM v{parsed.driver_version} (Update)")
+                    if inst_key:
+                        upgrade_ids.add(inst_key)
                     continue
                 if is_dev_inbox and cur_d is not None and pkg_d is not None and pkg_d < cur_d and not is_pkg_inbox:
                     downgrades.append(f"{dev.description}: installiert v{dev.driver_version} ({dev.driver_date}) > Paket v{parsed.driver_version} ({parsed.driver_date})")
+                    if inst_key:
+                        downgrade_ids.add(inst_key)
                     continue
-                if cur_ver == (0,):
-                    upgrades.append(f"{dev.description}: aktuell ohne Version -> {parsed.driver_version}")
-                elif new_ver > cur_ver:
+                if new_ver > cur_ver:
                     upgrades.append(f"{dev.description}: {dev.driver_version} -> {parsed.driver_version} (Update)")
+                    if inst_key:
+                        upgrade_ids.add(inst_key)
                 elif new_ver == cur_ver:
                     same_ver.append(f"{dev.description}: bereits v{dev.driver_version}")
+                    if inst_key:
+                        same_ids.add(inst_key)
                 else:
                     downgrades.append(f"{dev.description}: installiert v{dev.driver_version} > Paket v{parsed.driver_version}")
+                    if inst_key:
+                        downgrade_ids.add(inst_key)
 
-            if downgrades:
-                report.checks.append(
-                    CheckResult(
-                        id="version_guard",
-                        title="9. Versions- & Downgrade-Schutz",
-                        status=CheckStatus.FAIL if block_downgrade else CheckStatus.WARN,
-                        summary=(
-                            "BLOCKIERT: Treiberpaket ist ÄLTER als der installierte Treiber (Downgrade verweigert)!"
-                            if block_downgrade
-                            else "Achtung: Paket ist ÄLTER als der aktuell installierte Treiber (Downgrade)!"
-                        ),
-                        details="\n".join(downgrades[:6]),
-                        blocking=block_downgrade,
+            target_inst = (target_device_instance_id or "").strip().upper()
+            if target_inst and target_inst in matched_inst_ids:
+                if target_inst in downgrade_ids:
+                    report.checks.append(
+                        CheckResult(
+                            id="version_guard",
+                            title="9. Versions- & Downgrade-Schutz",
+                            status=CheckStatus.FAIL if block_downgrade else CheckStatus.WARN,
+                            summary=(
+                                "BLOCKIERT: Treiberpaket ist ÄLTER als der installierte Treiber (Downgrade verweigert)!"
+                                if block_downgrade
+                                else "Achtung: Paket ist ÄLTER als der aktuell installierte Treiber (Downgrade)!"
+                            ),
+                            details="\n".join(downgrades[:6]),
+                            blocking=block_downgrade,
+                        )
                     )
-                )
-            elif upgrades:
-                report.checks.append(
-                    CheckResult(
-                        id="version_guard",
-                        title="9. Versions- & Downgrade-Schutz",
-                        status=CheckStatus.PASS,
-                        summary=f"Echtes Upgrade erkannt für {len(upgrades)} Gerät(e).",
-                        details="\n".join(upgrades[:6]),
+                elif target_inst in same_ids:
+                    report.checks.append(
+                        CheckResult(
+                            id="version_guard",
+                            title="9. Versions- & Downgrade-Schutz",
+                            status=CheckStatus.FAIL if block_downgrade else CheckStatus.INFO,
+                            summary=(
+                                "BLOCKIERT: Exakt diese Treiberversion ist bereits installiert (keine Doppelinstallation)!"
+                                if block_downgrade
+                                else "Exakt diese Treiberversion ist bereits installiert."
+                            ),
+                            details="\n".join(same_ver[:6]),
+                            blocking=block_downgrade,
+                        )
                     )
-                )
+                else:
+                    extra_parts: list[str] = []
+                    if downgrades or same_ver:
+                        extra_parts.append(
+                            "Hinweis: Weitere passende Geräte sind bereits aktuell/neuer und bleiben unter Windows PnP unberührt."
+                        )
+                    detail_lines = upgrades[:4] + downgrades[:3] + same_ver[:3] + extra_parts
+                    report.checks.append(
+                        CheckResult(
+                            id="version_guard",
+                            title="9. Versions- & Downgrade-Schutz",
+                            status=CheckStatus.PASS,
+                            summary=(
+                                f"Echtes Upgrade für Zielgerät erkannt ({len(upgrades)} Upgrade(s); "
+                                f"{len(downgrades) + len(same_ver)} weitere(s) Gerät(e) bereits aktuell/neuer)."
+                                if (downgrades or same_ver)
+                                else f"Echtes Upgrade erkannt für {len(upgrades)} Gerät(e)."
+                            ),
+                            details="\n".join(detail_lines),
+                            blocking=False,
+                        )
+                    )
             else:
-                report.checks.append(
-                    CheckResult(
-                        id="version_guard",
-                        title="9. Versions- & Downgrade-Schutz",
-                        status=CheckStatus.FAIL if block_downgrade else CheckStatus.INFO,
-                        summary=(
-                            "BLOCKIERT: Exakt diese Treiberversion ist bereits installiert (keine Doppelinstallation)!"
-                            if block_downgrade
-                            else "Exakt diese Treiberversion ist bereits installiert."
-                        ),
-                        details="\n".join(same_ver[:6]),
-                        blocking=block_downgrade,
+                if upgrades and downgrades:
+                    report.checks.append(
+                        CheckResult(
+                            id="version_guard",
+                            title="9. Versions- & Downgrade-Schutz",
+                            status=CheckStatus.WARN,
+                            summary=(
+                                f"Gemischter Abgleich: {len(upgrades)} Gerät(e) erhalten ein echtes Upgrade; "
+                                f"{len(downgrades)} andere(s) Gerät(e) sind bereits neuer und werden von Windows PnP nicht herabgestuft."
+                            ),
+                            details="\n".join(upgrades[:4] + downgrades[:4]),
+                            blocking=False,
+                        )
                     )
-                )
+                elif downgrades:
+                    report.checks.append(
+                        CheckResult(
+                            id="version_guard",
+                            title="9. Versions- & Downgrade-Schutz",
+                            status=CheckStatus.FAIL if block_downgrade else CheckStatus.WARN,
+                            summary=(
+                                "BLOCKIERT: Treiberpaket ist ÄLTER als der installierte Treiber (Downgrade verweigert)!"
+                                if block_downgrade
+                                else "Achtung: Paket ist ÄLTER als der aktuell installierte Treiber (Downgrade)!"
+                            ),
+                            details="\n".join(downgrades[:6]),
+                            blocking=block_downgrade,
+                        )
+                    )
+                elif upgrades:
+                    report.checks.append(
+                        CheckResult(
+                            id="version_guard",
+                            title="9. Versions- & Downgrade-Schutz",
+                            status=CheckStatus.PASS,
+                            summary=f"Echtes Upgrade erkannt für {len(upgrades)} Gerät(e).",
+                            details="\n".join(upgrades[:6]),
+                        )
+                    )
+                else:
+                    report.checks.append(
+                        CheckResult(
+                            id="version_guard",
+                            title="9. Versions- & Downgrade-Schutz",
+                            status=CheckStatus.FAIL if block_downgrade else CheckStatus.INFO,
+                            summary=(
+                                "BLOCKIERT: Exakt diese Treiberversion ist bereits installiert (keine Doppelinstallation)!"
+                                if block_downgrade
+                                else "Exakt diese Treiberversion ist bereits installiert."
+                            ),
+                            details="\n".join(same_ver[:6]),
+                            blocking=block_downgrade,
+                        )
+                    )
 
         # ------------------------------------------------------------------
         # CHECK 10: Boot- & Systemkritikalitäts-Bewertung
@@ -1137,15 +1228,83 @@ def run_preflight_verification(
             for name in (*found_orig_names.values(), *parsed.referenced_files)
         )
         model_descs = " ".join(desc for desc, _ in parsed.models[:20] if desc)
-        is_bloatware_pkg = (
-            is_oem_companion_bloatware_candidate(
-                title=parsed.file_name + " " + " ".join(p.name for p in found_files),
-                driver_class=parsed.inf_class,
-                provider=parsed.provider,
-                model=model_descs,
-                hwid=" ".join(parsed.hardware_ids[:5]),
-            )
-            or (
+        is_monitor_inf = (
+            parsed.inf_class.strip().lower() == "monitor"
+            or parsed.class_guid.lower() == "{4d36e96e-e325-11ce-bfc1-08002be10318}"
+        )
+        has_companion_marker = is_oem_companion_bloatware_candidate(
+            title=parsed.file_name + " " + " ".join(p.name for p in found_files),
+            driver_class=parsed.inf_class,
+            provider=parsed.provider,
+            model=model_descs,
+            hwid=" ".join(parsed.hardware_ids[:5]),
+        )
+        if is_monitor_inf:
+            if has_companion_marker or parsed.has_add_software or has_exe_payload:
+                icm_rank: dict[str, int] = {}
+                for idx_i, raw_i in enumerate(parsed.icm_profiles):
+                    key_i = Path(raw_i).name.strip().lower()
+                    if key_i and key_i not in icm_rank:
+                        icm_rank[key_i] = idx_i
+                candidate_icms = [p for p in found_files if p.suffix.lower() in (".icm", ".icc")]
+                candidate_icms.sort(key=lambda p: (icm_rank.get(p.name.lower(), len(icm_rank)), p.name.lower()))
+                valid_icm_paths: list[Path] = []
+                for icm_p in candidate_icms:
+                    ok_icm, _ = validate_icc_profile_file(icm_p)
+                    if ok_icm:
+                        valid_icm_paths.append(icm_p)
+
+                bloat_names: list[str] = [
+                    p.name for p in (*all_binary_paths, *found_files) if p.suffix.lower() == ".exe"
+                ]
+                for p in (*all_binary_paths, *found_files):
+                    if is_oem_companion_bloatware_candidate(
+                        p.name, driver_class=parsed.inf_class, provider=parsed.provider
+                    ):
+                        bloat_names.append(p.name)
+                if parsed.has_add_software and not bloat_names:
+                    bloat_names.append("AddSoftware")
+                stripped_list = sorted(set(bloat_names))
+
+                if valid_icm_paths:
+                    report.monitor_icm_only_files = [str(p.resolve()) for p in valid_icm_paths]
+                    report.stripped_bloatware_files = stripped_list
+                    report.companion_bloatware_stripped = True
+                    icm_names_str = ", ".join(p.name for p in valid_icm_paths)
+                    bloat_str = ", ".join(stripped_list) if stripped_list else "Hersteller-Begleitkomponenten"
+                    report.checks.append(
+                        CheckResult(
+                            id="oem_bloatware",
+                            title="Smart-Bloatware-Filter (Monitor-Farbprofile)",
+                            status=CheckStatus.WARN,
+                            summary=(
+                                f"Smart-Extract aktiv: {len(valid_icm_paths)} offizielle(s) WHQL-Farbprofil(e) "
+                                "extrahiert — OEM-Begleitsoftware wird NICHT installiert!"
+                            ),
+                            details=(
+                                f"Übernommene Farbprofile: {icm_names_str}\n"
+                                f"Übersprungene Begleitsoftware: {bloat_str}"
+                            ),
+                            blocking=False,
+                        )
+                    )
+                else:
+                    report.checks.append(
+                        CheckResult(
+                            id="oem_bloatware",
+                            title="Hersteller-Begleitsoftware-Schutz",
+                            status=CheckStatus.FAIL,
+                            summary="BLOCKIERT: Monitor-Paket enthält OEM-Begleitsoftware ohne gültige .icm-Farbprofile!",
+                            details=(
+                                f"INF: {parsed.file_name} | Anbieter: {parsed.provider or 'Unbekannt'} | "
+                                f"Klasse: {parsed.inf_class or 'Monitor'}\n"
+                                "Tipp: Aktivieren Sie stattdessen unter Werkzeuge → Anzeige & Farbprofile das Offline-EDID-Farbprofil."
+                            ),
+                            blocking=True,
+                        )
+                    )
+        else:
+            is_bloatware_pkg = has_companion_marker or (
                 parsed.inf_class.strip().lower() in ("softwarecomponent", "extension")
                 and parsed.has_add_software
                 and is_oem_companion_bloatware_candidate(
@@ -1155,26 +1314,21 @@ def run_preflight_verification(
                     model=model_descs,
                 )
             )
-            or (
-                parsed.inf_class.strip().lower() == "monitor"
-                and (parsed.has_add_software or has_exe_payload)
-            )
-        )
-        if is_bloatware_pkg:
-            report.checks.append(
-                CheckResult(
-                    id="oem_bloatware",
-                    title="Hersteller-Begleitsoftware-Schutz",
-                    status=CheckStatus.FAIL,
-                    summary="BLOCKIERT: OEM-Begleitsoftware / Bloatware-Installer erkannt (kein reiner Hardwaretreiber)!",
-                    details=(
-                        f"INF: {parsed.file_name} | Anbieter: {parsed.provider or 'Unbekannt'} | "
-                        f"Klasse: {parsed.inf_class or 'Unbekannt'}\n"
-                        "Treibwerk installiert keine Hersteller-Begleitsoftware (z. B. DisplayWidget, Armoury Crate) über Treiberpakete."
-                    ),
-                    blocking=True,
+            if is_bloatware_pkg:
+                report.checks.append(
+                    CheckResult(
+                        id="oem_bloatware",
+                        title="Hersteller-Begleitsoftware-Schutz",
+                        status=CheckStatus.FAIL,
+                        summary="BLOCKIERT: OEM-Begleitsoftware / Bloatware-Installer erkannt (kein reiner Hardwaretreiber)!",
+                        details=(
+                            f"INF: {parsed.file_name} | Anbieter: {parsed.provider or 'Unbekannt'} | "
+                            f"Klasse: {parsed.inf_class or 'Unbekannt'}\n"
+                            "Treibwerk installiert keine Hersteller-Begleitsoftware (z. B. DisplayWidget, Armoury Crate) über Treiberpakete."
+                        ),
+                        blocking=True,
+                    )
                 )
-            )
 
         # ------------------------------------------------------------------
         # Gesamturteil berechnen
@@ -1205,11 +1359,19 @@ def run_preflight_verification(
         elif has_warn:
             report.overall_safe_to_install = True
             report.risk_level = "MITTEL"
-            report.verdict_title = "WHQL VERIFIZIERT — Installation mit Hinweisen & Schutzschild möglich"
-            report.verdict_summary = (
-                "WHQL-Signatur, Katalog-Hashes und HVCI-Binärprüfungen wurden bestanden. "
-                "Bitte beachten Sie die markierten Hinweise (z.B. boot-kritische Klasse, Downgrade oder fehlender HWID-Treffer)."
-            )
+            if report.companion_bloatware_stripped and report.monitor_icm_only_files:
+                icm_names = ", ".join(Path(p).name for p in report.monitor_icm_only_files)
+                report.verdict_title = "WHQL VERIFIZIERT — Smart-Extract: Nur offizielle Farbprofile (ohne Bloatware)"
+                report.verdict_summary = (
+                    "WHQL-Signatur & Katalog-Hashes bestanden. Treibwerk installiert ausschließlich "
+                    f"die offiziellen Farbprofile ({icm_names}) ohne Hersteller-Begleitsoftware."
+                )
+            else:
+                report.verdict_title = "WHQL VERIFIZIERT — Installation mit Hinweisen & Schutzschild möglich"
+                report.verdict_summary = (
+                    "WHQL-Signatur, Katalog-Hashes und HVCI-Binärprüfungen wurden bestanden. "
+                    "Bitte beachten Sie die markierten Hinweise (z.B. boot-kritische Klasse, Downgrade oder fehlender HWID-Treffer)."
+                )
         else:
             report.overall_safe_to_install = True
             report.risk_level = "NIEDRIG"
