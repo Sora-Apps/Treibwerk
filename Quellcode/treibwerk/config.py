@@ -379,6 +379,12 @@ OEM_COMPANION_BLOATWARE_MARKERS: tuple[str, ...] = (
     "lg monitor app",
     "lgmonitorapp",
     "onscreen control",
+    "msi_driver_utility",
+    "msi driver utility",
+    "driver_utility_installer",
+    "msiutilityinstaller",
+    "asus_driver_utility",
+    "gigabyte_driver_utility",
 )
 
 _CORE_HARDWARE_VENDORS: tuple[str, ...] = (

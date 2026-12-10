@@ -359,6 +359,7 @@ class UpdatesView(QWidget):
     request_system_reboot = pyqtSignal()
     request_backup_device = pyqtSignal(object)  # DeviceInfo
     navigate_to = pyqtSignal(int)
+    returned_to_start = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)

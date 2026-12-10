@@ -615,6 +615,42 @@ def is_driver_already_installed_in_inventory(
     return _is_driver_already_installed_indexed(oem_by_inf, dev_entries, cand)
 
 
+def is_candidate_rejected_by_preflight(
+    cand: UpdateCandidate,
+    rejected_map: dict[str, dict[str, object]],
+) -> bool:
+    """Prüft, ob ein Katalog-/WUA-Kandidat bereits als Bloatware/HWID-Fehlmatch blockiert wurde (Anti-Endlos-Scan)."""
+    if not rejected_map:
+        return False
+    src_up = (cand.source or "").upper()
+    if any(v in src_up for v in ("NVIDIA DIREKT", "AMD DIREKT", "INTEL DIREKT")):
+        return False
+
+    key = (cand.device_instance_id or cand.matched_hwid or "").strip().upper()
+    if not key:
+        return False
+    entry = rejected_map.get(key)
+    if not entry:
+        return False
+
+    rej_uid = str(entry.get("update_id") or "").strip().lower()
+    cand_uid = (cand.update_id or "").strip().lower()
+    if rej_uid and cand_uid and rej_uid == cand_uid:
+        return True
+
+    rej_ver = str(entry.get("version") or "").strip()
+    cand_ver = (cand.new_version or "").strip()
+    if rej_ver and cand_ver:
+        if parse_version_tuple(cand_ver) > parse_version_tuple(rej_ver):
+            return False
+
+    rej_d = parse_any_date(str(entry.get("driver_date") or ""))
+    cand_d = parse_any_date(cand.new_date)
+    if rej_d and cand_d and cand_d > rej_d:
+        return False
+    return True
+
+
 def _source_api_priority(source: str) -> int:
     s = (source or "").upper()
     if "NVIDIA DIREKT" in s or "AMD DIREKT" in s or "INTEL DIREKT" in s:

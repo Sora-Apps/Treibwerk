@@ -370,6 +370,238 @@ class TestV150SmartIntelligence(unittest.TestCase):
         self.assertEqual(set(batch_res.installed_update_ids), {"c1", "p1"})
         self.assertIn("Bereits durch Chipsatz-Update aktualisiert", batch_res.details)
 
+    def test_updates_view_returned_to_start_signal_and_ast_self_attr_audit(self) -> None:
+        import ast
+        import ctypes
+        import http.client
+        import urllib.request
+        from PyQt6 import QtCore, QtGui, QtWidgets
+        from treibwerk.ui.views.updates_view import UpdatesView
+
+        app = QApplication.instance() or QApplication([])
+        uv = UpdatesView()
+        fired: list[bool] = []
+        uv.returned_to_start.connect(lambda: fired.append(True))
+        uv.mode_stack.setCurrentIndex(1)
+        uv._go_back_to_start()
+        self.assertEqual(uv.mode_stack.currentIndex(), 0)
+        self.assertEqual(fired, [True])
+        uv.deleteLater()
+        app.processEvents()
+
+        # Statischer AST-Audit über alle self.<attr> und Cross-View-Zugriffe in Quellcode/treibwerk
+        root_base = Path(__file__).resolve().parents[1]
+        root_dir = root_base / "Quellcode" / "treibwerk"
+
+        def _collect_target_attrs(target, attrs: set[str]) -> None:
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+                attrs.add(target.attr)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    _collect_target_attrs(elt, attrs)
+
+        class_attrs: dict[str, set[str]] = {}
+        class_bases: dict[str, set[str]] = {}
+        for py_file in sorted(root_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef):
+                    attrs = class_attrs.setdefault(node.name, set())
+                    bases = class_bases.setdefault(node.name, set())
+                    for b in node.bases:
+                        if isinstance(b, ast.Name):
+                            bases.add(b.id)
+                        elif isinstance(b, ast.Attribute):
+                            bases.add(b.attr)
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            attrs.add(item.name)
+                        elif isinstance(item, ast.Assign):
+                            for t in item.targets:
+                                if isinstance(t, ast.Name):
+                                    attrs.add(t.id)
+                        elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                            attrs.add(item.target.id)
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Assign):
+                            for t in sub.targets:
+                                _collect_target_attrs(t, attrs)
+                        elif isinstance(sub, ast.AnnAssign):
+                            _collect_target_attrs(sub.target, attrs)
+
+        std_attrs: set[str] = set(dir(object)) | set(dir(Exception))
+        for mod in (QtWidgets, QtCore, QtGui, urllib.request, ctypes, http.client):
+            for name in dir(mod):
+                cls = getattr(mod, name)
+                if isinstance(cls, type):
+                    std_attrs.update(dir(cls))
+
+        missing: list[str] = []
+        for py_file in sorted(root_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef):
+                    known = set(class_attrs[node.name]) | std_attrs
+                    for b in class_bases[node.name]:
+                        if b in class_attrs:
+                            known |= class_attrs[b]
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
+                            if sub.attr not in known:
+                                missing.append(f"{py_file.relative_to(root_base)}:{sub.lineno}: {node.name}.{sub.attr}")
+
+        view_map = {
+            "updates_view": "UpdatesView",
+            "cleaner_view": "CleanerView",
+            "tools_view": "ToolsView",
+            "backup_view": "BackupView",
+        }
+        mw_path = root_dir / "ui" / "main_window.py"
+        mw_tree = ast.parse(mw_path.read_text(encoding="utf-8"), filename=str(mw_path))
+        for sub in ast.walk(mw_tree):
+            if (
+                isinstance(sub, ast.Attribute)
+                and isinstance(sub.value, ast.Attribute)
+                and isinstance(sub.value.value, ast.Name)
+                and sub.value.value.id == "self"
+                and sub.value.attr in view_map
+            ):
+                vcls = view_map[sub.value.attr]
+                known = class_attrs[vcls] | std_attrs
+                if sub.attr not in known:
+                    missing.append(f"main_window.py:{sub.lineno}: {vcls}.{sub.attr}")
+        self.assertEqual(missing, [], f"Fehlende Klassen-Attribute gefunden: {missing}")
+
+    def test_hidclass_addsoftware_msi_bloatware_and_hwid_mismatch_blocked_and_remembered(self) -> None:
+        from treibwerk.core.preflight_verifier import run_preflight_verification
+        from treibwerk.core.update_engine import is_candidate_rejected_by_preflight
+        from treibwerk.models import CheckStatus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_dir = root / "msi_hid_pkg"
+            pkg_dir.mkdir()
+            inf_p = pkg_dir / "mdh0010.inf"
+            inf_p.write_text(
+                '[Version]\n'
+                'Signature="$WINDOWS NT$"\n'
+                'Class=HIDClass\n'
+                'ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}\n'
+                'Provider="Micro-Star INT\'L CO., LTD."\n'
+                'DriverVer=07/07/2026,1.0.0.24\n'
+                'CatalogFile=mdh0010.cat\n'
+                '[Manufacturer]\n'
+                '%MSI%=Standard,NTamd64.10.0...16299\n'
+                '[Standard.NTamd64.10.0...16299]\n'
+                '%HID.DeviceDesc%=MSI, USB\\VID_1462&PID_3FA4&MI_00\n'
+                '[SourceDisksFiles]\n'
+                'MSI_Driver_Utility_Installer.exe=1,,\n'
+                'ModulInterface.dll=1,,\n'
+                '[MSI.NTAMD64.Software]\n'
+                'AddSoftware = MSIUtilityInstaller,0x00000001,MSI_Control_Install\n',
+                encoding="utf-8",
+            )
+            (pkg_dir / "MSI_Driver_Utility_Installer.exe").write_bytes(b"MZ" + b"\x00" * 64)
+            (pkg_dir / "ModulInterface.dll").write_bytes(b"MZ" + b"\x00" * 64)
+
+            # 1. Gerät ohne &MI_00 (wie USB\VID_1462&PID_3FA4\A02019010700) -> Check 3 + Bloatware beide FAIL/blocking
+            dev_no_mi = DeviceInfo(
+                instance_id=r"USB\VID_1462&PID_3FA4\A02019010700",
+                description="USB-Eingabegerät",
+                class_name="HIDClass",
+                class_guid="{745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
+                manufacturer="(Standardsystemgeräte)",
+                status="Started",
+                driver_version="10.0.26100.10068",
+                driver_date="2006-06-21",
+                is_inbox=True,
+                hardware_ids=[r"USB\VID_1462&PID_3FA4&REV_0000", r"USB\VID_1462&PID_3FA4"],
+            )
+            rep_no_mi = run_preflight_verification(inf_p, system_devices=[dev_no_mi], strict_whql=False)
+            self.assertFalse(rep_no_mi.overall_safe_to_install)
+            c3 = next((c for c in rep_no_mi.checks if c.id == "hwid_match"), None)
+            cb = next((c for c in rep_no_mi.checks if c.id == "oem_bloatware"), None)
+            self.assertIsNotNone(c3)
+            self.assertEqual(c3.status, CheckStatus.FAIL)
+            self.assertTrue(c3.blocking)
+            self.assertIsNotNone(cb)
+            self.assertEqual(cb.status, CheckStatus.FAIL)
+            self.assertTrue(cb.blocking)
+            self.assertIn("MSI_Driver_Utility_Installer.exe", cb.details)
+
+            # 2. Gerät MIT &MI_00 -> Check 3 PASS, aber Bloatware-Wrapper (AddSoftware+.exe ohne .sys) bleibt BLOCKIERT
+            dev_with_mi = DeviceInfo(
+                instance_id=r"USB\VID_1462&PID_3FA4&MI_00\A02019010700",
+                description="USB-Eingabegerät",
+                class_name="HIDClass",
+                class_guid="{745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
+                manufacturer="(Standardsystemgeräte)",
+                status="Started",
+                hardware_ids=[r"USB\VID_1462&PID_3FA4&MI_00"],
+            )
+            rep_with_mi = run_preflight_verification(inf_p, system_devices=[dev_with_mi], strict_whql=False)
+            self.assertFalse(rep_with_mi.overall_safe_to_install)
+            c3_ok = next((c for c in rep_with_mi.checks if c.id == "hwid_match"), None)
+            cb_still = next((c for c in rep_with_mi.checks if c.id == "oem_bloatware"), None)
+            self.assertEqual(c3_ok.status, CheckStatus.PASS)
+            self.assertEqual(cb_still.status, CheckStatus.FAIL)
+            self.assertTrue(cb_still.blocking)
+
+            # 3. Drucker-INF mit abweichender HWID behält Check 3 als WARN (non-blocking) für Spooler-Bindung
+            prn_dir = root / "prn_pkg"
+            prn_dir.mkdir()
+            prn_inf = prn_dir / "brpri.inf"
+            prn_inf.write_text(
+                '[Version]\n'
+                'Signature="$WINDOWS NT$"\n'
+                'Class=Printer\n'
+                'ClassGuid={4d36e979-e325-11ce-bfc1-08002be10318}\n'
+                'Provider="Brother"\n'
+                'DriverVer=01/01/2025,1.0.0.1\n'
+                '[Manufacturer]\n'
+                '%B%=Models,NTamd64\n'
+                '[Models.NTamd64]\n'
+                '"Brother HL"=B_INST, USBPRINT\\BrotherHL\n',
+                encoding="utf-8",
+            )
+            rep_prn = run_preflight_verification(prn_inf, system_devices=[dev_no_mi], strict_whql=False)
+            c3_prn = next((c for c in rep_prn.checks if c.id == "hwid_match"), None)
+            self.assertEqual(c3_prn.status, CheckStatus.WARN)
+            self.assertFalse(c3_prn.blocking)
+
+            # 4. Anti-Endlos-Scan in AuditDatabase für blockierte Bloatware/HWID-Fehlmatch-Pakete
+            db = AuditDatabase(root / "audit.db")
+            db.record_rejected_catalog_package(
+                dev_no_mi.instance_id,
+                update_id="dc5b25d1-7881-493b-b17b-a2c2f6f022bc",
+                matched_hwid=r"USB\VID_1462&PID_3FA4",
+                version="1.0.0.24",
+                driver_date="2026-07-06",
+                reason="Bloatware / HWID",
+                title="Micro-Star INT'L CO., LTD. HIDClass Driver Update (1.0.0.24)",
+            )
+            rej = db.get_rejected_catalog_packages()
+            cand_same = UpdateCandidate(
+                update_id="dc5b25d1-7881-493b-b17b-a2c2f6f022bc",
+                title="Micro-Star INT'L CO., LTD. HIDClass Driver Update (1.0.0.24)",
+                source="Microsoft WHQL-Katalog",
+                device_instance_id=dev_no_mi.instance_id,
+                matched_hwid=r"USB\VID_1462&PID_3FA4",
+                new_version="1.0.0.24",
+                new_date="2026-07-06",
+            )
+            cand_newer = UpdateCandidate(
+                update_id="new-uid-1025",
+                title="Micro-Star INT'L CO., LTD. HIDClass Driver Update (1.0.0.25)",
+                source="Microsoft WHQL-Katalog",
+                device_instance_id=dev_no_mi.instance_id,
+                matched_hwid=r"USB\VID_1462&PID_3FA4",
+                new_version="1.0.0.25",
+                new_date="2026-09-01",
+            )
+            self.assertTrue(is_candidate_rejected_by_preflight(cand_same, rej))
+            self.assertFalse(is_candidate_rejected_by_preflight(cand_newer, rej))
+
 
 if __name__ == "__main__":
     unittest.main()

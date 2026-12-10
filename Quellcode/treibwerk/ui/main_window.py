@@ -95,6 +95,7 @@ from treibwerk.core.scanner import SystemInventory, scan_system_inventory
 from treibwerk.core.update_engine import (
     deduplicate_and_select_newest_candidates,
     download_and_verify_batch,
+    is_candidate_rejected_by_preflight,
     is_microsoft_nvidia_or_amd_driver,
     parse_any_date,
     search_all_devices_catalog_updates,
@@ -1164,6 +1165,7 @@ class MainWindow(QMainWindow):
         self.updates_view.set_scan_progress(5, "Lese PnP-Geräte & DriverStore...")
         ignored_keys = self.audit_db.get_ignored_keys()
         applied_icms = self.audit_db.get_applied_monitor_icm_packages()
+        rejected_catalog = self.audit_db.get_rejected_catalog_packages()
 
         def _job(progress_cb=None):
             def _step(pct: int, text: str) -> None:
@@ -1268,6 +1270,7 @@ class MainWindow(QMainWindow):
                 if (c.device_instance_id or c.update_id).strip().lower() not in ignored_keys
                 and c.update_id.strip().lower() not in ignored_keys
                 and not is_monitor_candidate_satisfied_by_applied_icm(c, applied_icms)
+                and not is_candidate_rejected_by_preflight(c, rejected_catalog)
             ]
             return inv, health, assessments, deduped
 
@@ -1405,6 +1408,21 @@ class MainWindow(QMainWindow):
                     self.last_preflight = it.preflight_report
 
             if blocked:
+                for it in blocked:
+                    rep = it.preflight_report
+                    if rep is not None and any(
+                        c.status.name == "FAIL" and c.blocking and c.id in ("oem_bloatware", "hwid_match")
+                        for c in rep.checks
+                    ):
+                        self.audit_db.record_rejected_catalog_package(
+                            it.candidate.device_instance_id or it.candidate.matched_hwid,
+                            update_id=it.candidate.update_id,
+                            matched_hwid=it.candidate.matched_hwid,
+                            version=it.candidate.new_version,
+                            driver_date=it.candidate.new_date,
+                            reason=describe_queued_block_reason(it),
+                            title=it.candidate.title,
+                        )
                 blocked_details = " | ".join(
                     f"{it.candidate.device_name or it.candidate.title}: {describe_queued_block_reason(it)}"
                     for it in blocked[:5]

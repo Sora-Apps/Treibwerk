@@ -468,3 +468,65 @@ class AuditDatabase:
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
                 ("applied_monitor_icm_packages", json.dumps(data, ensure_ascii=False)),
             )
+
+    def get_rejected_catalog_packages(self) -> dict[str, dict[str, object]]:
+        """Gibt alle vom Preflight dauerhaft als Bloatware/HWID-Fehlmatch blockierten Katalogpakete zurück."""
+        raw = self.get_setting("rejected_catalog_packages", "{}")
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {
+                    str(k).strip().upper(): v
+                    for k, v in data.items()
+                    if str(k).strip() and isinstance(v, dict)
+                }
+        except Exception:
+            pass
+        return {}
+
+    def record_rejected_catalog_package(
+        self,
+        device_key: str,
+        *,
+        update_id: str = "",
+        matched_hwid: str = "",
+        version: str = "",
+        driver_date: str = "",
+        reason: str = "",
+        title: str = "",
+    ) -> None:
+        """Speichert ein vom Preflight blockiertes Katalog-/WUA-Paket (Bloatware/HWID-Fehlmatch), um Endlos-Scans zu verhindern."""
+        norm_key = (device_key or "").strip().upper()
+        if not norm_key:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                ("rejected_catalog_packages",),
+            ).fetchone()
+            data: dict[str, dict[str, object]] = {}
+            if row:
+                try:
+                    parsed = json.loads(row["value"] or "{}")
+                    if isinstance(parsed, dict):
+                        data = {
+                            str(k).strip().upper(): v
+                            for k, v in parsed.items()
+                            if str(k).strip() and isinstance(v, dict)
+                        }
+                except Exception:
+                    data = {}
+            data[norm_key] = {
+                "update_id": str(update_id or "").strip(),
+                "matched_hwid": str(matched_hwid or "").strip(),
+                "version": str(version or "").strip(),
+                "driver_date": str(driver_date or "").strip(),
+                "reason": str(reason or "").strip(),
+                "title": str(title or "").strip(),
+                "rejected_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                ("rejected_catalog_packages", json.dumps(data, ensure_ascii=False)),
+            )

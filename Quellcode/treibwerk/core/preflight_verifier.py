@@ -590,18 +590,36 @@ def run_preflight_verification(
                 )
             )
         else:
-            report.checks.append(
-                CheckResult(
-                    id="hwid_match",
-                    title="3. Hardware-ID-Abgleich (dieser PC)",
-                    status=CheckStatus.WARN,
-                    summary="Keine Übereinstimmung mit aktuell angeschlossener Hardware gefunden!",
-                    details=(
-                        f"Die INF enthält {len(parsed.hardware_ids)} Hardware-ID(s), aber keines Ihrer "
-                        "aktuell verbundenen Geräte nutzt diese IDs. Installieren Sie keine unpassenden Treiber!"
-                    ),
+            is_printer_inf = (parsed.inf_class or "").strip().lower() == "printer"
+            sample_hwids = ", ".join(parsed.hardware_ids[:4]) if parsed.hardware_ids else "Keine"
+            if is_printer_inf:
+                report.checks.append(
+                    CheckResult(
+                        id="hwid_match",
+                        title="3. Hardware-ID-Abgleich (dieser PC)",
+                        status=CheckStatus.WARN,
+                        summary="Keine Übereinstimmung mit aktuell angeschlossener Hardware gefunden!",
+                        details=(
+                            f"Die INF enthält {len(parsed.hardware_ids)} Hardware-ID(s), aber keines Ihrer "
+                            "aktuell verbundenen Geräte nutzt diese IDs. Bei Druckern kann die Bindung dennoch über den Print Spooler erfolgen."
+                        ),
+                    )
                 )
-            )
+            else:
+                report.checks.append(
+                    CheckResult(
+                        id="hwid_match",
+                        title="3. Hardware-ID-Abgleich (dieser PC)",
+                        status=CheckStatus.FAIL,
+                        summary="BLOCKIERT: Paket-Hardware-IDs passen zu keinem angeschlossenen Gerät auf diesem PC!",
+                        details=(
+                            f"Windows PnP kann dieses Paket nicht an ein vorhandenes Gerät binden "
+                            f"(z. B. Katalog-Teilstring-Treffer wie '&MI_00' vs. Gerät ohne '&MI_00').\n"
+                            f"Beispiel-HWIDs in der INF: {sample_hwids}"
+                        ),
+                        blocking=True,
+                    )
+                )
 
         # ------------------------------------------------------------------
         # CHECK 4: Dateivollständigkeit (alle in INF referenzierten Dateien vorhanden?)
@@ -1304,17 +1322,27 @@ def run_preflight_verification(
                         )
                     )
         else:
-            is_bloatware_pkg = has_companion_marker or (
-                parsed.inf_class.strip().lower() in ("softwarecomponent", "extension")
-                and parsed.has_add_software
-                and is_oem_companion_bloatware_candidate(
-                    title="",
-                    driver_class=parsed.inf_class,
-                    provider=parsed.provider,
-                    model=model_descs,
+            has_sys_kernel_driver = any(p.suffix.lower() == ".sys" for p in (*all_binary_paths, *found_files))
+            is_pure_addsoftware_exe_wrapper = bool(
+                parsed.has_add_software and has_exe_payload and not has_sys_kernel_driver
+            )
+            is_bloatware_pkg = (
+                has_companion_marker
+                or is_pure_addsoftware_exe_wrapper
+                or (
+                    parsed.inf_class.strip().lower() in ("softwarecomponent", "extension")
+                    and parsed.has_add_software
+                    and is_oem_companion_bloatware_candidate(
+                        title="",
+                        driver_class=parsed.inf_class,
+                        provider=parsed.provider,
+                        model=model_descs,
+                    )
                 )
             )
             if is_bloatware_pkg:
+                exe_names = sorted({p.name for p in (*all_binary_paths, *found_files) if p.suffix.lower() == ".exe"})
+                exe_line = f"Blockierte Begleitsoftware: {', '.join(exe_names)}\n" if exe_names else ""
                 report.checks.append(
                     CheckResult(
                         id="oem_bloatware",
@@ -1324,7 +1352,8 @@ def run_preflight_verification(
                         details=(
                             f"INF: {parsed.file_name} | Anbieter: {parsed.provider or 'Unbekannt'} | "
                             f"Klasse: {parsed.inf_class or 'Unbekannt'}\n"
-                            "Treibwerk installiert keine Hersteller-Begleitsoftware (z. B. DisplayWidget, Armoury Crate) über Treiberpakete."
+                            f"{exe_line}"
+                            "Treibwerk installiert keine Hersteller-Begleitsoftware (z. B. DisplayWidget, Armoury Crate, MSI Driver Utility) über Treiberpakete."
                         ),
                         blocking=True,
                     )

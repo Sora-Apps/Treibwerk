@@ -6,6 +6,8 @@ Alle wesentlichen Änderungen an **Treibwerk** werden hier nach [Keep a Changelo
 
 ### Behoben
 - **In-App-Updater SSL-Fehler nach GitHub-Weiterleitung (`release-assets.githubusercontent.com`) behoben:** Beim Herunterladen von `Treibwerk-Setup.exe.sha256` / `Treibwerk-Setup.exe` leitet `github.com` (Sectigo) per `302 Redirect` auf `release-assets.githubusercontent.com` (Let’s Encrypt / `ISRG Root X1`) weiter. In `_open_safe_https` (`app_updater.py`) ging die erfasste Weiterleitungs-URL bei einem SSL-Fehler verloren, sodass der Windows-Stammzertifikatsabgleich nur für `github.com` und nicht für den Download-Host ausgelöst wurde. Alle Weiterleitungsziele werden nun zuverlässig erfasst und über mehrere Redirect-Hops hinweg synchronisiert (inkl. neuer Regressionstests).
+- **`AttributeError` bei „← Übersicht“ (`UpdatesView.returned_to_start`) behoben:** Das fehlende `pyqtSignal()` in `UpdatesView` (`updates_view.py`) wurde ergänzt; ein neuer statischer AST-Audit prüft ab sofort alle Klassenattribute und View-Zugriffe im gesamten Projekt.
+- **Endlos-Vorschläge durch OEM-Bloatware-Wrapper & HWID-Teilstring-Fehlmatches (z. B. MSI `mdh0010.inf` / `USB-Eingabegerät`) behoben:** Check 3 (`preflight_verifier.py`) blockiert nun nicht passende PnP-Pakete hart (außer Drucker-Spooler-Pakete), der Begleitsoftware-Schutz blockiert auch reine `AddSoftware` + `.exe`-Wrapper ohne `.sys`-Treiber (z. B. `MSI_Driver_Utility_Installer.exe`), und als Bloatware/HWID-Fehlmatch blockierte Katalogpakete werden dauerhaft in `treibwerk_audit.db` gemerkt (Anti-Endlos-Scan, bis eine neuere Version erscheint).
 
 ## [1.5.2] - 2026-12-10
 
